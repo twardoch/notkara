@@ -54,7 +54,9 @@ pub fn worker_path() -> Option<PathBuf> {
         return p.is_file().then_some(p);
     }
     let file = format!("{WORKER_NAME}{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe() {
+    // Resolve symlinks (e.g. `~/.local/bin/notkara-cli` → the app bundle) so the worker next to
+    // the real binary is found.
+    if let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize()) {
         // Next to the app first; test binaries live deeper (`target/debug/deps/…` or, with
         // Cargo's build-dir layout, `target/debug/build/<pkg>/<hash>/out/…`), so look a few
         // levels up as well.

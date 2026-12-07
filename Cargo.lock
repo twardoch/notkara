@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "notkara"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4010,11 +4010,12 @@ dependencies = [
  "serde",
  "sys-locale",
  "toml 1.2.3+spec-1.1.0",
+ "winresource",
 ]
 
 [[package]]
 name = "notkara-asr"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4031,7 +4032,7 @@ dependencies = [
 
 [[package]]
 name = "notkara-audio"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4047,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "notkara-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4066,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "notkara-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4083,7 +4084,7 @@ dependencies = [
 
 [[package]]
 name = "notkara-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4101,7 +4102,7 @@ dependencies = [
 
 [[package]]
 name = "notkara-llm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4118,7 +4119,7 @@ dependencies = [
 
 [[package]]
 name = "notkara-llm-worker"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "env_logger",
  "notkara-llm",
@@ -4126,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "notkara-notes"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8531,6 +8532,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
+ "version_check",
 ]
 
 [[package]]

@@ -19,10 +19,23 @@ mod model;
 mod settings;
 mod style;
 
+/// The window and taskbar icon (the macOS .app carries its own .icns as well).
+fn icon() -> Option<eframe::egui::IconData> {
+    let img = image::load_from_memory_with_format(include_bytes!("../assets/icon/notkara-256.png"), image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(eframe::egui::IconData { rgba: img.into_raw(), width, height })
+}
+
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let mut viewport = eframe::egui::ViewportBuilder::default();
+    if let Some(icon) = icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("Notkara")
             .with_app_id("notkara")
             .with_inner_size([420.0, 560.0])

@@ -1,0 +1,36 @@
+# Build and test on macOS, Windows and Linux; keep the packaged builds as artifacts
+# (`gh run download --name notkara-windows`).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos, os: macos-latest }
+          - { name: windows, os: windows-latest }
+          - { name: linux, os: ubuntu-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Build, test and package
+        run: python build.py --test --no-dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notkara-${{ matrix.name }}
+          path: dist/Notkara-*
+          if-no-files-found: error
+          retention-days: 14

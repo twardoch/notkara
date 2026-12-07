@@ -1,0 +1,62 @@
+# When a vN.N.N tag is pushed (release.py does this through gitnextver), build every platform
+# and attach the builds to that tag's GitHub release, creating the release if needed.
+# release.py uploads the macOS build from the maintainer's Mac; the macOS job here only fills in
+# files that are missing, so a local (possibly signed) build is never replaced.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish (e.g. v1.0.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos, os: macos-latest, replace: false }
+          - { name: windows, os: windows-latest, replace: true }
+          - { name: linux, os: ubuntu-latest, replace: true }
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: ./.github/actions/setup
+      - name: Check the version matches the tag
+        shell: bash
+        run: |
+          ver=$(python -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+          [ "v$ver" = "$TAG" ] || echo "::warning::Cargo.toml says $ver but the tag is $TAG (tag not made by release.py?)"
+      - name: Build and package
+        run: python build.py
+      - name: Attach to the release
+        shell: bash
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --verify-tag --title "Notkara $TAG" --generate-notes \
+            || gh release view "$TAG" >/dev/null   # another job may have just created it
+          existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for f in dist/Notkara-*; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            if [ "${{ matrix.replace }}" = "true" ]; then
+              gh release upload "$TAG" "$f" --clobber
+            elif grep -qxF "$name" <<<"$existing"; then
+              echo "$name is already on the release; keeping it"
+            else
+              gh release upload "$TAG" "$f"
+            fi
+          done

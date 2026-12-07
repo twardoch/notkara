@@ -67,10 +67,31 @@ notkara-cli watch                         # run headless
 Requires Rust 1.95+, CMake and a C/C++ toolchain (whisper.cpp and llama.cpp are built from
 source); on macOS, Xcode (Swift, for the Apple Foundation Models bridge, and Metal).
 
+Python 3.11+ runs the build scripts; releases also need [uv](https://docs.astral.sh/uv/) (for
+`uvx gitnextver`) and the GitHub CLI `gh`.
+
 ```bash
-cargo build --release      # builds notkara, notkara-cli and notkara-llm-worker
-./target/release/notkara
+./build.py                 # dist/Notkara.app and Notkara-VERSION-macos-arm64.dmg (on macOS)
+./build.py --test          # run the tests first
+./install.py               # build, then install into /Applications (+ ~/.local/bin/notkara-cli)
+./install.py --uninstall   # remove it again (your journal and models stay)
+./release.py               # build, tag the next vN.N.N, publish a GitHub release
 ```
+
+| Script | macOS | Windows | Linux |
+|---|---|---|---|
+| `build.py` | `Notkara.app`, `.dmg` | `dist/Notkara/*.exe`, `.zip` (`--windows`) | `dist/notkara/`, `.tar.gz` |
+| `install.py` | `/Applications` (`--user`: `~/Applications`) | `%LOCALAPPDATA%\Programs\Notkara`, Start menu, `PATH` | `~/.local/lib/notkara`, `~/.local/bin`, `.desktop` |
+
+Each platform builds on itself: whisper.cpp and llama.cpp need that platform's C++ toolchain.
+`./build.py --windows` on a Mac works only with `cargo-xwin` set up; otherwise take the Windows
+build from GitHub Actions (`gh run download --name notkara-windows`).
+
+`release.py` builds and tests, sets `Cargo.toml` to the next version from `uvx gitnextver`,
+lets gitnextver commit, tag and push, builds the deliverables from the tagged tree and puts them
+on a new GitHub release. The `Release` workflow then adds the Windows and Linux builds to the same
+release. The macOS app is signed ad-hoc; set `NOTKARA_CODESIGN_IDENTITY` (and
+`NOTKARA_NOTARY_PROFILE`) to sign and notarize it for other Macs.
 
 On a base M2, transcription takes about 0.3× the recording's length with Large v3 Turbo, and
 tidying up a 5-minute recording takes 5–20 s. The first llama.cpp run after a build compiles Metal
@@ -82,6 +103,8 @@ shaders (about half a minute); macOS caches them afterwards.
 |---|---|
 | `apps/notkara` | the desktop app (eframe), English + Polish |
 | `apps/notkara-cli` | headless CLI |
+| `build.py`, `install.py`, `release.py` | build, install, release (see above) |
+| `.github/workflows` | CI on every push; Release on every `vN.N.N` tag |
 | `apps/notkara-llm-worker` | runs GGUF models out of process (llama.cpp and whisper.cpp bundle different ggml versions) |
 | `crates/engine` | recorder watching and the pipeline |
 | `crates/core` | settings, naming, `notkara.json`, volumes |

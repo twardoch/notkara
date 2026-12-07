@@ -34,3 +34,7 @@ open = "5"
 sys-locale = "0.3"
 # The en/pl catalogs.
 toml = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+# The .exe icon.
+winresource = "0.1"
