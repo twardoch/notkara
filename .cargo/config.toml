@@ -1,0 +1,6 @@
+# The Apple Foundation Models bridge (crates/llm, Swift) links the Swift runtime through
+# @rpath (libswift_Concurrency.dylib, …). A library's build.rs cannot add an rpath to the
+# binaries that depend on it, so every macOS binary in the workspace gets the system Swift
+# runtime folder here.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-args=-Wl,-rpath,/usr/lib/swift"]

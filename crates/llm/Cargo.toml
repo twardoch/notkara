@@ -1,0 +1,43 @@
+[package]
+name = "notkara-llm"
+description = "Prettify transcripts into structured Markdown and title them with a small local LLM (llama.cpp GGUF or Apple Foundation Models)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+# Run GGUF models in this process with llama.cpp. Off by default: llama.cpp's bundled ggml clashes
+# with whisper.cpp's when both are linked into one binary, so the app runs GGUF models in the
+# `notkara-llm-worker` process (which enables this feature) instead.
+llama = ["dep:llama-cpp-2", "dep:minijinja", "dep:minijinja-contrib"]
+
+[dependencies]
+notkara-core.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Downloads into the standard Hugging Face hub cache (async API driven by our own runtime so a
+# download can be cancelled by dropping its future).
+hf-hub.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
+# Renders the GGUF's own Jinja chat template (llama.cpp's built-in templater only knows a fixed
+# list of formats and cannot pass `enable_thinking`).
+minijinja = { version = "3", features = ["loop_controls", "json"], optional = true }
+minijinja-contrib = { version = "3", features = ["pycompat"], optional = true }
+
+[dev-dependencies]
+env_logger.workspace = true
+
+# llama.cpp: Metal on macOS, CPU (OpenMP) elsewhere. Pinned to a llama-cpp-rs commit after
+# 0.1.161 because the crates.io release bundles a llama.cpp without the `lfm3` architecture
+# (LiquidAI LFM3). Switch back to crates.io once 0.1.162+ is published.
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "afb9b5656b178bb8ae2feb836ef4f5729d91be59", default-features = false, features = ["common", "metal"], optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "afb9b5656b178bb8ae2feb836ef4f5729d91be59", default-features = false, features = ["common", "openmp"], optional = true }

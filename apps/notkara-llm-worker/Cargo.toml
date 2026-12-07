@@ -1,0 +1,16 @@
+[package]
+name = "notkara-llm-worker"
+description = "Notkara helper process: prettifies a transcript with a GGUF model (llama.cpp), JSON over stdin/stdout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "notkara-llm-worker"
+path = "src/main.rs"
+
+[dependencies]
+notkara-llm = { workspace = true, features = ["llama"] }
+env_logger.workspace = true

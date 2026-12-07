@@ -1,0 +1,128 @@
+# Notkara UI strings, English (the reference catalog).
+# A plain value is a string; a table of one/other (en) or one/few/many (pl) is a plural message
+# chosen by `count`. `{name}` placeholders must match in every language.
+
+[app]
+title = "Notkara"
+
+[status]
+waiting = "Waiting for a recorder"
+connected = "{name} connected"
+up_to_date = "all done"
+working = "Working on {index} of {total}"
+process = "Process"
+cancel = "Cancel"
+dismiss = "Dismiss"
+
+[status.pending]
+one = "{count} new recording"
+other = "{count} new recordings"
+
+[status.failed]
+one = "{count} failed"
+other = "{count} failed"
+
+[offer]
+question = "{name} connected. Use it as a recorder?"
+use = "Use"
+ignore = "Ignore"
+
+[stage]
+copying = "Copying…"
+converting = "Converting…"
+decoding = "Reading audio…"
+downloading_asr = "Downloading the speech model…"
+transcribing = "Transcribing…"
+downloading_llm = "Downloading the language model…"
+prettifying = "Tidying up…"
+typesetting = "Typesetting…"
+sharing = "Sharing…"
+
+[journal]
+empty = "Connect your recorder and your notes will appear here."
+open_pdf = "Open PDF"
+open_markdown = "Open notes"
+open_audio = "Play audio"
+open_folder = "Show in folder"
+retry = "Retry"
+failed = "Failed: {steps}"
+working = "In progress"
+
+[step]
+audio = "audio"
+transcript = "transcript"
+prettify = "tidy-up"
+pdf = "PDF"
+share = "sharing"
+
+[day]
+today = "Today"
+yesterday = "Yesterday"
+undated = "Undated"
+format = "{weekday}, {day} {month}"
+format_year = "{weekday}, {day} {month} {year}"
+
+[weekday]
+1 = "Monday"
+2 = "Tuesday"
+3 = "Wednesday"
+4 = "Thursday"
+5 = "Friday"
+6 = "Saturday"
+7 = "Sunday"
+
+[month]
+1 = "January"
+2 = "February"
+3 = "March"
+4 = "April"
+5 = "May"
+6 = "June"
+7 = "July"
+8 = "August"
+9 = "September"
+10 = "October"
+11 = "November"
+12 = "December"
+
+[settings]
+title = "Settings"
+open = "Settings"
+done = "Done"
+data_folder = "Data folder"
+change = "Change…"
+choose = "Choose…"
+show = "Show"
+recorders = "Recorders"
+no_recorders = "None yet. Connect one and choose Use."
+add = "Add"
+add_none = "Connect a recorder first"
+remove = "Remove"
+auto_process = "Process automatically when connected"
+language = "Language"
+auto = "Auto"
+audio = "Keep the audio"
+original = "Original"
+mp3 = "MP3"
+mp3_good = "Good"
+mp3_high = "High"
+mp3_best = "Best"
+transcript = "Transcribe"
+model = "Model"
+speech_language = "Spoken"
+prettify = "Tidy up into notes"
+llm = "With"
+not_available = "not available"
+downloaded = "downloaded"
+pdf = "Make PDF notes"
+theme = "Look"
+theme_renaissance = "Renaissance"
+theme_textbook = "Textbook"
+theme_modern = "Modern"
+paper = "Paper"
+portrait = "Portrait"
+landscape = "Landscape"
+share = "Copy the PDF to"
+no_folder = "no folder chosen"
+demo = "Demo mode: nothing is saved."
+save_failed = "Could not save the settings: {error}"

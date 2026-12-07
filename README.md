@@ -1,0 +1,99 @@
+# Notkara
+
+Plug in your audio recorder; get a daily journal.
+
+Notkara is a small, native, cross-platform desktop app (Rust, egui) built on the foundations
+of [craft-anything](https://github.com/storytold/craft-anything) and
+[craft-libs](https://github.com/storytold/craft-libs). When you connect a recorder you've told it
+about (say a Zoom Instamic that mounts as `/Volumes/INSTAMIC`), it picks up the recordings it
+hasn't seen yet and, depending on your settings:
+
+- **Audio** — copies each recording into the day's folder as `YYYY-MM-DD-HHMMSS-VOLUME.wav`,
+  either as is or converted to a good-quality MP3 (LAME VBR).
+- **Transcript** — transcribes it locally with Whisper (whisper.cpp) into a `.txt`. Multilingual;
+  Polish and English work well. The model is downloaded on first use into the standard Hugging
+  Face cache (`~/.cache/huggingface/hub`, or `HF_HOME` / `HF_HUB_CACHE`).
+  - **Prettify** — a small local LLM turns the transcript into structured Markdown (`.md`) and
+    gives it a short title (up to four words). The recording's files are then renamed
+    `YYYY-MM-DD-short-title.*`. Choose Apple's on-device Foundation Model (macOS 26+) or a GGUF
+    model run with llama.cpp: Qwen3 4B (2.5 GB, the most faithful), LFM3 1.7B (1.1 GB, fastest,
+    but tends to invent details) or Nemotron 3.5 Bolt E2B (4.1 GB, slowest). GGUF models run in a
+    separate helper, `notkara-llm-worker`, which must sit next to the app.
+- **PDF notes** — typesets the notes as a book-like PDF and a print-ready HTML page: three themes
+  (Renaissance, Textbook, Modern), A4/A5/Letter/Legal, portrait or landscape, running heads and
+  folios.
+  - **Share PDF** — also copies the PDF to a folder of your choice (e.g. Dropbox).
+
+Nothing leaves your computer. The recorder is only ever read, never changed.
+
+## Where things go
+
+By default everything lives in `~/Music/Notkara` (your Music folder on Windows and Linux,
+too); you can pick another folder.
+
+```
+~/Music/Notkara/
+├── notkara.json                 the table of contents: every recording processed
+└── 2026-12-07-INSTAMIC/              one folder per day and recorder
+    ├── 2026-12-07-team-sync.wav
+    ├── 2026-12-07-team-sync.txt      transcript
+    ├── 2026-12-07-team-sync.md       prettified notes
+    ├── 2026-12-07-team-sync.html
+    └── 2026-12-07-team-sync.pdf
+```
+
+The day is the day of the recording. A recording counts as processed once it is in
+`notkara.json`; delete its entry to have it processed again.
+
+## Use
+
+Start **Notkara**, connect the recorder and click **Use** when it asks whether that volume
+is a recorder. From then on it works by itself whenever the recorder is connected (or waits for
+**Process**, if you turn automatic processing off). The gear opens the few settings there are.
+The interface speaks English and Polish and follows your system language.
+
+`notkara-cli` does the same without a window:
+
+```bash
+notkara-cli volumes                       # mounted volumes, recorders marked
+notkara-cli process INSTAMIC              # process a recorder now
+notkara-cli file ~/rec.wav --volume DESK  # process one file
+notkara-cli models                        # models and whether they're downloaded
+notkara-cli watch                         # run headless
+```
+
+## Build
+
+Requires Rust 1.95+, CMake and a C/C++ toolchain (whisper.cpp and llama.cpp are built from
+source); on macOS, Xcode (Swift, for the Apple Foundation Models bridge, and Metal).
+
+```bash
+cargo build --release      # builds notkara, notkara-cli and notkara-llm-worker
+./target/release/notkara
+```
+
+On a base M2, transcription takes about 0.3× the recording's length with Large v3 Turbo, and
+tidying up a 5-minute recording takes 5–20 s. The first llama.cpp run after a build compiles Metal
+shaders (about half a minute); macOS caches them afterwards.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `apps/notkara` | the desktop app (eframe), English + Polish |
+| `apps/notkara-cli` | headless CLI |
+| `apps/notkara-llm-worker` | runs GGUF models out of process (llama.cpp and whisper.cpp bundle different ggml versions) |
+| `crates/engine` | recorder watching and the pipeline |
+| `crates/core` | settings, naming, `notkara.json`, volumes |
+| `crates/audio` | copy, MP3, recording time, decoding |
+| `crates/asr` | Whisper transcription, model cache |
+| `crates/llm` | prettify and title (llama.cpp, Apple Foundation Models) |
+| `crates/notes` | Markdown → HTML and PDF (Typst), themes |
+
+The design notes are in [docs/PLAN.md](docs/PLAN.md).
+
+## License
+
+Apache-2.0. Bundled fonts are under the SIL Open Font License: Inter for the interface
+(`apps/notkara/assets/fonts`); EB Garamond, Source Serif 4, Source Sans 3 and Inter for the notes
+(`crates/notes/assets/fonts`).

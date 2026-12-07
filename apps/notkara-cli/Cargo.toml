@@ -1,0 +1,27 @@
+[package]
+name = "notkara-cli"
+description = "Headless Notkara: process a recorder or a file, watch, list models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "notkara-cli"
+path = "src/main.rs"
+
+[dependencies]
+notkara-core.workspace = true
+notkara-engine.workspace = true
+notkara-asr.workspace = true
+notkara-llm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
+ctrlc = "3"
+clap = { version = "4", features = ["derive"] }
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+crossbeam-channel.workspace = true

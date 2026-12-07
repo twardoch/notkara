@@ -1,0 +1,24 @@
+[package]
+name = "notkara-engine"
+description = "Watches for recorders and runs the configured pipeline: audio, transcript, prettify, notes, share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+notkara-core.workspace = true
+notkara-audio.workspace = true
+notkara-asr.workspace = true
+notkara-llm.workspace = true
+notkara-notes.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+log.workspace = true
+crossbeam-channel.workspace = true
+craft-atomic.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+hound = "3.5"

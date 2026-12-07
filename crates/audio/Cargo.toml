@@ -1,0 +1,22 @@
+[package]
+name = "notkara-audio"
+description = "Copy recordings, convert to MP3, read recording times and decode to 16 kHz mono for transcription"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+notkara-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+log.workspace = true
+symphonia = { version = "0.6", features = ["all"] }
+rubato = "5"
+mp3lame-encoder = "0.3"
+id3 = "1"
+
+[dev-dependencies]
+hound = "3.5"
+tempfile = "3"

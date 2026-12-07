@@ -1,0 +1,36 @@
+[package]
+name = "notkara"
+description = "Notkara: turns your audio recorder into a daily journal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+notkara-core.workspace = true
+notkara-engine.workspace = true
+notkara-asr.workspace = true
+notkara-llm.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+crossbeam-channel.workspace = true
+chrono.workspace = true
+serde.workspace = true
+craft-quit = { workspace = true, features = ["ui"] }
+
+# The same egui as craft-quit (0.37).
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "accesskit", "persistence", "wayland", "x11"] }
+# egui's monochrome emoji fonts carry the few icons the window uses (⚙ 🔊 📄 📝 🗀 ⚠).
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
+# `NOTKARA_SCREENSHOT=<file.png>`: save a picture of the window (development aid).
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Native folder pickers (data folder, share folder).
+rfd = "0.17"
+# Reveal files and folders in the OS.
+open = "5"
+# The system language for "auto".
+sys-locale = "0.3"
+# The en/pl catalogs.
+toml = "1"

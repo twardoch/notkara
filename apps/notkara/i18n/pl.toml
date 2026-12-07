@@ -1,0 +1,131 @@
+# Notkara: napisy interfejsu po polsku. Klucze i {zmienne} jak w en.toml.
+# Liczba mnoga: one (1), few (2–4, 22–24…), many (0, 5–21, 25…).
+
+[app]
+title = "Notkara"
+
+[status]
+waiting = "Czekam na dyktafon"
+connected = "Podłączono {name}"
+up_to_date = "wszystko gotowe"
+working = "Nagranie {index} z {total}"
+process = "Przetwórz"
+cancel = "Przerwij"
+dismiss = "Zamknij"
+
+[status.pending]
+one = "{count} nowe nagranie"
+few = "{count} nowe nagrania"
+many = "{count} nowych nagrań"
+other = "{count} nowego nagrania"
+
+[status.failed]
+one = "{count} nieudane"
+few = "{count} nieudane"
+many = "{count} nieudanych"
+other = "{count} nieudanego"
+
+[offer]
+question = "Podłączono {name}. Czy to dyktafon?"
+use = "Tak, używaj"
+ignore = "Pomiń"
+
+[stage]
+copying = "Kopiuję…"
+converting = "Konwertuję…"
+decoding = "Wczytuję dźwięk…"
+downloading_asr = "Pobieram model mowy…"
+transcribing = "Spisuję…"
+downloading_llm = "Pobieram model językowy…"
+prettifying = "Porządkuję notatki…"
+typesetting = "Składam PDF…"
+sharing = "Udostępniam…"
+
+[journal]
+empty = "Podłącz dyktafon, a notatki pojawią się tutaj."
+open_pdf = "Otwórz PDF"
+open_markdown = "Otwórz notatki"
+open_audio = "Odtwórz nagranie"
+open_folder = "Pokaż w folderze"
+retry = "Ponów"
+failed = "Nie udało się: {steps}"
+working = "W toku"
+
+[step]
+audio = "dźwięk"
+transcript = "transkrypcja"
+prettify = "porządkowanie"
+pdf = "PDF"
+share = "udostępnianie"
+
+[day]
+today = "Dziś"
+yesterday = "Wczoraj"
+undated = "Bez daty"
+format = "{weekday}, {day} {month}"
+format_year = "{weekday}, {day} {month} {year}"
+
+[weekday]
+1 = "poniedziałek"
+2 = "wtorek"
+3 = "środa"
+4 = "czwartek"
+5 = "piątek"
+6 = "sobota"
+7 = "niedziela"
+
+[month]
+1 = "stycznia"
+2 = "lutego"
+3 = "marca"
+4 = "kwietnia"
+5 = "maja"
+6 = "czerwca"
+7 = "lipca"
+8 = "sierpnia"
+9 = "września"
+10 = "października"
+11 = "listopada"
+12 = "grudnia"
+
+[settings]
+title = "Ustawienia"
+open = "Ustawienia"
+done = "Gotowe"
+data_folder = "Folder z danymi"
+change = "Zmień…"
+choose = "Wybierz…"
+show = "Pokaż"
+recorders = "Dyktafony"
+no_recorders = "Jeszcze żadnego. Podłącz dyktafon i wybierz „Tak”."
+add = "Dodaj"
+add_none = "Najpierw podłącz dyktafon"
+remove = "Usuń"
+auto_process = "Przetwarzaj od razu po podłączeniu"
+language = "Język"
+auto = "Automatycznie"
+audio = "Zachowaj nagranie"
+original = "Oryginał"
+mp3 = "MP3"
+mp3_good = "Dobra"
+mp3_high = "Wysoka"
+mp3_best = "Najlepsza"
+transcript = "Spisz tekst"
+model = "Model"
+speech_language = "Mowa"
+prettify = "Uporządkuj w notatki"
+llm = "Za pomocą"
+not_available = "niedostępny"
+downloaded = "pobrany"
+pdf = "Zrób notatki w PDF"
+theme = "Wygląd"
+theme_renaissance = "Renesans"
+theme_textbook = "Podręcznik"
+theme_modern = "Nowoczesny"
+paper = "Papier"
+portrait = "Pionowo"
+landscape = "Poziomo"
+share = "Kopiuj PDF do"
+no_folder = "nie wybrano folderu"
+demo = "Tryb demo: nic nie jest zapisywane."
+save_failed = "Nie udało się zapisać ustawień: {error}"

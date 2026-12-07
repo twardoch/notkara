@@ -1,0 +1,20 @@
+[package]
+name = "notkara-notes"
+description = "Typeset Markdown notes as print-aware HTML and PDF with book-like themes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+# The bundled fonts (assets/fonts/*) are under the SIL Open Font License 1.1; see their OFL.txt.
+
+[dependencies]
+notkara-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+log.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+typst = "0.15"
+typst-pdf = "0.15"
+typst-layout = "0.15"
+base64 = "0.22"

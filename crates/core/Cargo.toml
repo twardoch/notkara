@@ -1,0 +1,25 @@
+[package]
+name = "notkara-core"
+description = "Shared types, settings, naming, the notkara.json table of contents and recorder volume detection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+log.workspace = true
+dirs.workspace = true
+craft-settings.workspace = true
+craft-atomic.workspace = true
+deunicode = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile = "3"
