@@ -3,7 +3,19 @@ description: Rust, Python 3.12, a Rust cache, and the Linux system libraries egu
 runs:
   using: composite
   steps:
+    # llama.cpp (a git submodule of llama-cpp-rs) has paths longer than Windows' 260-character
+    # limit; cargo's built-in git can't check them out, so use the git CLI with long paths on.
+    - name: Windows long paths
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        git config --global core.longpaths true
+        echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
     - uses: dtolnay/rust-toolchain@stable
+    - name: Short cargo home on Windows (keeps git checkout paths short)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: echo "CARGO_HOME=C:\\c" >> "$GITHUB_ENV"
     - uses: Swatinem/rust-cache@v2
     - uses: actions/setup-python@v5
       with:

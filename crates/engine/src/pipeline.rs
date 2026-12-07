@@ -1,8 +1,9 @@
 //! One job: the recordings of a volume, one file, or a redo of one entry. See the "Pipeline"
 //! section of `docs/PLAN.md`.
 
-use crate::text;
+use crate::steps::Steps;
 use crate::worker::{Inner, Job, source_ref};
+use crate::{reconcile, remove, text};
 use crate::{Event, Stage};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, NaiveDateTime};
@@ -59,7 +60,7 @@ impl Step {
 
 /// Decide which steps to run: failed and pending ones, and ones the settings enable now that
 /// were off; steps whose inputs can never exist stay off.
-fn plan(entry: &mut Entry, cfg: &Config) {
+pub(crate) fn plan(entry: &mut Entry, cfg: &Config) {
     fn want(s: &mut StepStatus, enabled_now: bool, possible: bool) {
         *s = match *s {
             StepStatus::Done => StepStatus::Done,
@@ -75,7 +76,7 @@ fn plan(entry: &mut Entry, cfg: &Config) {
     want(&mut entry.prettify, cfg.transcript.enabled && cfg.transcript.prettify, has_transcript);
     want(&mut entry.pdf, cfg.pdf.enabled, has_transcript);
     let has_pdf = entry.pdf != StepStatus::Off;
-    want(&mut entry.share, cfg.pdf.enabled && cfg.pdf.share, has_pdf);
+    want(&mut entry.share, cfg.pdf.sharing(), has_pdf);
     // This run re-creates the errors of the steps it runs; older ones are history.
     entry.errors.clear();
 }
@@ -97,6 +98,24 @@ fn unique_basename(dir: &Path, folder: &str, base: &str, toc: &Toc, own_id: Opti
     (2..).map(|n| format!("{base}-{n}")).find(|c| !taken(c)).unwrap_or_else(|| base.to_string())
 }
 
+/// Path of the original recording if it is still reachable (and still the same size).
+pub(crate) fn locate_source(steps: &dyn Steps, source: &SourceRef) -> Option<PathBuf> {
+    if source.path.is_empty() {
+        return None;
+    }
+    let p = Path::new(&source.path);
+    let candidate = if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        steps
+            .list_volumes()
+            .into_iter()
+            .find(|v| v.name == source.volume)
+            .map(|v| source.path.split('/').fold(v.path, |acc, c| acc.join(c)))
+    };
+    candidate.filter(|c| std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.len() == source.size))
+}
+
 fn write_text(path: &Path, text: &str) -> Result<()> {
     craft_atomic::atomic_write(path, text.as_bytes()).with_context(|| format!("cannot write {}", path.display()))
 }
@@ -109,7 +128,7 @@ pub(crate) fn run_job(inner: &Inner, job: &Job) {
         Job::File { path, volume_name } => {
             Volume { name: volume_name.clone(), path: path.parent().map(Path::to_path_buf).unwrap_or_default() }
         }
-        Job::Redo(_) => Volume { name: String::new(), path: PathBuf::new() },
+        Job::Redo(_) | Job::MakeNotes(_) | Job::Reconcile => Volume { name: String::new(), path: PathBuf::new() },
     };
     let fail_job = |msg: String, volume: Volume| {
         inner.emit(Event::Error(msg));
@@ -121,7 +140,8 @@ pub(crate) fn run_job(inner: &Inner, job: &Job) {
     if let Err(e) = inner.sync_toc(&mut inner.lock(), &data_dir) {
         return fail_job(format!("Cannot read {}: {e:#}", Toc::path(&data_dir).display()), job_volume);
     }
-    let mut run = Run { inner, cfg, data_dir, volume: job_volume.clone(), index: 0, total: 0, file: String::new(), save_failed: false };
+    let mut run =
+        Run { inner, cfg, data_dir, volume: job_volume.clone(), index: 0, total: 0, file: String::new(), save_failed: false, regen: false };
 
     match job {
         Job::Process(volume) => {
@@ -178,7 +198,8 @@ pub(crate) fn run_job(inner: &Inner, job: &Job) {
                 cancelled: inner.cancelled(),
             });
         }
-        Job::Redo(id) => {
+        Job::Reconcile => run.reconcile(),
+        Job::Redo(id) | Job::MakeNotes(id) => {
             let Some(entry) = inner.lock().toc.find(id).cloned() else {
                 return fail_job(format!("No entry {id} in {}", Toc::path(&run.data_dir).display()), job_volume);
             };
@@ -192,7 +213,7 @@ pub(crate) fn run_job(inner: &Inner, job: &Job) {
             }
             run.total = 1;
             inner.emit(Event::JobStarted { volume: run.volume.clone(), total: 1 });
-            let outcome = run.redo(entry, source);
+            let outcome = if matches!(job, Job::MakeNotes(_)) { run.make_notes(entry, source) } else { run.redo(entry, source) };
             inner.finish_job(Event::JobFinished {
                 volume: run.volume.clone(),
                 done: usize::from(outcome == Outcome::Done),
@@ -214,6 +235,8 @@ struct Run<'a> {
     file: String,
     /// A ToC save failed in this job already (reported once).
     save_failed: bool,
+    /// Re-creating missing files (reconcile): never rename, write only files that are missing.
+    regen: bool,
 }
 
 impl Run<'_> {
@@ -265,20 +288,8 @@ impl Run<'_> {
         self.inner.emit(Event::EntryUpdated(entry.clone()));
     }
 
-    /// Path of the original recording if it is still reachable (and still the same file).
     fn locate_source(&self, source: &SourceRef) -> Option<PathBuf> {
-        let p = Path::new(&source.path);
-        let candidate = if p.is_absolute() {
-            Some(p.to_path_buf())
-        } else {
-            self.inner
-                .steps
-                .list_volumes()
-                .into_iter()
-                .find(|v| v.name == source.volume)
-                .map(|v| source.path.split('/').fold(v.path, |acc, c| acc.join(c)))
-        };
-        candidate.filter(|c| std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.len() == source.size))
+        locate_source(&*self.inner.steps, source)
     }
 
     fn process_new(&mut self, src: &Path, source: SourceRef) -> Outcome {
@@ -313,7 +324,7 @@ impl Run<'_> {
         };
         plan(&mut entry, &self.cfg);
         self.save(&entry);
-        self.run_steps(&mut entry, None, Some(src))
+        self.run_steps(&mut entry, None, Some(src), false)
     }
 
     fn redo(&mut self, mut entry: Entry, source: Option<PathBuf>) -> Outcome {
@@ -321,13 +332,104 @@ impl Run<'_> {
         plan(&mut entry, &self.cfg);
         entry.processed_at = Some(Local::now());
         self.save(&entry);
-        self.run_steps(&mut entry, None, source.as_deref())
+        self.run_steps(&mut entry, None, source.as_deref(), false)
+    }
+
+    /// `Command::MakeNotes`: transcript (only if needed and missing), prettify (if the notes are
+    /// missing), PDF (always re-made) and share (if on in the settings and not shared yet),
+    /// whatever the on/off switches say. The audio step is left alone.
+    fn make_notes(&mut self, mut entry: Entry, source: Option<PathBuf>) -> Outcome {
+        use StepStatus::*;
+        self.file = Path::new(&entry.source.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| entry.id.clone());
+        let have_md = entry.prettify == Done && self.existing(entry.files.markdown.as_ref()).is_some();
+        let have_txt = entry.transcript == Done && self.existing(entry.files.transcript.as_ref()).is_some();
+        let mut run: Vec<Step> = Vec::new();
+        if !have_md {
+            if !have_txt {
+                entry.transcript = Pending;
+                run.push(Step::Transcript);
+            }
+            entry.prettify = Pending;
+            run.push(Step::Prettify);
+        }
+        entry.pdf = Pending;
+        run.push(Step::Pdf);
+        if self.cfg.pdf.share && self.cfg.pdf.share_dir.is_some() && entry.share != Done {
+            entry.share = Pending;
+            run.push(Step::Share);
+        }
+        entry.errors.retain(|e| !run.iter().any(|s| e.starts_with(&format!("{}: ", s.name()))));
+        entry.processed_at = Some(Local::now());
+        self.save(&entry);
+        self.run_steps(&mut entry, None, source.as_deref(), true)
+    }
+
+    /// `Command::Reconcile`: check the data folder, save the ToC once, then re-create what is
+    /// missing (one job, cancellable).
+    fn reconcile(&mut self) {
+        let inner = self.inner;
+        let toc = inner.lock().toc.clone();
+        let plan = reconcile::plan(&toc, &self.data_dir, &self.cfg, &*inner.steps);
+        let report = &plan.report;
+        let touched = !report.pruned.is_empty() || !plan.changed.is_empty() || !plan.adopted.is_empty();
+        if touched {
+            let result = {
+                let mut state = inner.lock();
+                state.toc.entries.retain(|e| !report.pruned.contains(&e.id));
+                for e in plan.changed.iter().chain(&plan.adopted) {
+                    state.toc.upsert(e.clone());
+                }
+                state.toc.save(&self.data_dir)
+            };
+            if let Err(e) = result {
+                inner.emit(Event::Error(format!("Cannot save {}: {e:#}", Toc::path(&self.data_dir).display())));
+                self.save_failed = true;
+            }
+            for e in plan.changed.iter().chain(&plan.adopted) {
+                inner.emit(Event::EntryUpdated(e.clone()));
+            }
+            log::info!(
+                "reconciled {}: {} missing file(s), {} to re-create, {} pruned, {} adopted",
+                self.data_dir.display(),
+                report.missing.len(),
+                report.regenerate.len(),
+                report.pruned.len(),
+                report.adopted.len()
+            );
+        }
+        inner.emit(Event::Reconciled { regenerate: report.regenerate.len(), pruned: report.pruned.clone(), adopted: plan.adopted.len() });
+        if report.regenerate.is_empty() {
+            return;
+        }
+        self.total = report.regenerate.len();
+        inner.emit(Event::JobStarted { volume: self.volume.clone(), total: self.total });
+        let (mut done, mut failed) = (0, 0);
+        for (index, id) in report.regenerate.iter().enumerate() {
+            if inner.cancelled() {
+                break;
+            }
+            let Some(mut entry) = inner.lock().toc.find(id).cloned() else { continue };
+            self.index = index;
+            self.file = Path::new(&entry.source.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| entry.id.clone());
+            // Adopted files are new entries (named by title like any other); the others keep
+            // their names.
+            self.regen = !plan.adopted.iter().any(|a| &a.id == id);
+            let source = self.locate_source(&entry.source);
+            match self.run_steps(&mut entry, None, source.as_deref(), false) {
+                Outcome::Done => done += 1,
+                Outcome::Failed => failed += 1,
+                Outcome::Cancelled | Outcome::Skipped => {}
+            }
+        }
+        self.regen = false;
+        inner.finish_job(Event::JobFinished { volume: self.volume.clone(), done, failed, cancelled: inner.cancelled() });
     }
 
     /// Run every `Pending` step whose inputs are there, in order, saving after each.
-    fn run_steps(&mut self, entry: &mut Entry, mut text: Option<String>, source: Option<&Path>) -> Outcome {
+    /// `notes_only`: leave the audio step out (and out of the outcome).
+    fn run_steps(&mut self, entry: &mut Entry, mut text: Option<String>, source: Option<&Path>, notes_only: bool) -> Outcome {
         use StepStatus::*;
-        if entry.audio == Pending {
+        if entry.audio == Pending && !notes_only {
             if self.inner.cancelled() {
                 return Outcome::Cancelled;
             }
@@ -348,7 +450,8 @@ impl Run<'_> {
             let r = self.step_prettify(entry, text.as_deref());
             self.finish(entry, Step::Prettify, r);
         }
-        if entry.pdf == Pending && entry.transcript == Done && matches!(entry.prettify, Off | Done) {
+        // From the prettified notes, or from the transcript when prettify is off.
+        if entry.pdf == Pending && (entry.prettify == Done || (entry.transcript == Done && entry.prettify == Off)) {
             if self.inner.cancelled() {
                 return Outcome::Cancelled;
             }
@@ -362,14 +465,60 @@ impl Run<'_> {
             let r = self.step_share(entry);
             self.finish(entry, Step::Share, r);
         }
-        let statuses = [entry.audio, entry.transcript, entry.prettify, entry.pdf, entry.share];
-        if statuses.contains(&Failed) {
+        let statuses = [if notes_only { Off } else { entry.audio }, entry.transcript, entry.prettify, entry.pdf, entry.share];
+        let outcome = if statuses.contains(&Failed) {
             Outcome::Failed
         } else if statuses.contains(&Pending) {
             if self.inner.cancelled() { Outcome::Cancelled } else { Outcome::Failed }
         } else {
             Outcome::Done
+        };
+        if outcome == Outcome::Done && !self.inner.cancelled() {
+            self.maybe_remove(entry);
         }
+        outcome
+    }
+
+    /// `AudioAction::remove_from_recorder`: delete the recording from the recorder when every
+    /// rule in `remove.rs` holds. A refusal or a failed delete is noted in `entry.errors`
+    /// (prefix `remove: `) without failing the entry.
+    fn maybe_remove(&mut self, entry: &mut Entry) {
+        if !(self.cfg.audio.enabled && self.cfg.audio.remove_from_recorder) || entry.removed_from_recorder_at.is_some() {
+            return;
+        }
+        let steps = self.inner.steps.clone();
+        let cancel = self.inner.cancel.clone();
+        let verdict = {
+            let mut p = self.progress(Stage::Removing);
+            remove::check(&self.cfg, entry, &self.data_dir, &*steps, &mut p, &cancel)
+        };
+        let error = match verdict {
+            remove::Verdict::Skip(why) => {
+                log::info!("{}: not removing the recording from the recorder: {why}", entry.id);
+                return;
+            }
+            remove::Verdict::Refuse(why) => why,
+            remove::Verdict::Remove(path) => {
+                if self.inner.cancelled() {
+                    return;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        log::info!("{}: removed {} from the recorder", entry.id, path.display());
+                        entry.removed_from_recorder_at = Some(Local::now());
+                        entry.errors.retain(|e| !e.starts_with(remove::ERROR_PREFIX));
+                        self.progress(Stage::Removing)(1.0);
+                        self.save(entry);
+                        return;
+                    }
+                    Err(e) => format!("cannot delete {}: {e}", path.display()),
+                }
+            }
+        };
+        log::warn!("{}: {error}", entry.id);
+        entry.errors.retain(|e| !e.starts_with(remove::ERROR_PREFIX));
+        entry.errors.push(format!("{}{error}", remove::ERROR_PREFIX));
+        self.save(entry);
     }
 
     /// Record a step's result. A step that errs because of a cancel stays `Pending`.
@@ -391,8 +540,9 @@ impl Run<'_> {
     fn step_audio(&mut self, entry: &mut Entry, source: Option<&Path>) -> Result<()> {
         let src = source.ok_or_else(|| anyhow!("the recording is not available (is the recorder connected?)"))?;
         let src_ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).filter(|e| !e.is_empty()).unwrap_or_else(|| "wav".into());
-        let convert = self.cfg.audio.format == AudioFormat::Mp3 && src_ext != "mp3";
-        let ext = if self.cfg.audio.format == AudioFormat::Mp3 { "mp3".to_string() } else { src_ext };
+        let format = self.cfg.audio.format;
+        let convert = format == AudioFormat::Clean;
+        let ext = if convert { "mp3".to_string() } else { src_ext };
         let name = format!("{}.{ext}", entry.basename);
         let dst = self.data_dir.join(&entry.folder).join(&name);
         let cancel = self.inner.cancel.clone();
@@ -400,7 +550,7 @@ impl Run<'_> {
         if convert {
             let mut p = self.progress(Stage::Converting);
             p(0.0);
-            steps.convert_to_mp3(src, &dst, self.cfg.audio.mp3_quality, entry.title.as_deref(), entry.recorded_at, &mut p, &cancel)?;
+            steps.export_clean_mp3(src, &dst, self.cfg.audio.mp3_quality, entry.title.as_deref(), entry.recorded_at, &mut p, &cancel)?;
             p(1.0);
         } else {
             let mut p = self.progress(Stage::Copying);
@@ -409,14 +559,21 @@ impl Run<'_> {
             p(1.0);
         }
         entry.files.audio = Some(Self::rel(entry, &name));
+        entry.files.audio_format = Some(format);
         Ok(())
     }
 
     /// Returns the transcript text.
     fn step_transcript(&mut self, entry: &mut Entry, source: Option<&Path>) -> Result<String> {
-        let input = self
-            .existing(entry.files.audio.as_ref())
-            .or_else(|| source.map(Path::to_path_buf))
+        // Transcribe from the untouched recording when we have it: the clean copy has already been
+        // denoised for listening, and denoising twice (or at all, for Whisper) costs accuracy.
+        let copy = self.existing(entry.files.audio.as_ref());
+        let copy_is_original = entry.files.audio_format != Some(AudioFormat::Clean);
+        let input = copy
+            .clone()
+            .filter(|_| copy_is_original)
+            .or_else(|| source.filter(|p| p.is_file()).map(Path::to_path_buf))
+            .or(copy)
             .ok_or_else(|| anyhow!("no audio to transcribe (is the recorder connected?)"))?;
         let cancel = self.inner.cancel.clone();
         let steps = self.inner.steps.clone();
@@ -430,22 +587,34 @@ impl Run<'_> {
             p(1.0);
             path
         };
-        let samples = {
+        // With cleanup on, diarization gets the un-denoised sound (`raw`) when it differs:
+        // denoising can blur the voices apart.
+        let (samples, raw) = if self.cfg.transcript.clean_audio {
+            let mut p = self.progress(Stage::Cleaning);
+            p(0.0);
+            let s = steps.decode_clean(&input, &mut p, &cancel).with_context(|| format!("cannot clean up the sound of {}", input.display()))?;
+            p(1.0);
+            s
+        } else {
             let mut p = self.progress(Stage::Decoding);
             p(0.0);
             let s = steps.decode(&input, &mut p, &cancel).with_context(|| format!("cannot decode {}", input.display()))?;
             p(1.0);
-            s
+            (s, None)
         };
         let opts = TranscribeOptions { language: self.cfg.transcript.language.clone(), threads: 0 };
-        let transcript = {
+        let mut transcript = {
             let mut p = self.progress(Stage::Transcribing);
             p(0.0);
             let t = steps.transcribe(&model_path, &samples, &opts, &mut p, &cancel)?;
             p(1.0);
             t
         };
-        let text = transcript.to_text();
+        let turns = if self.cfg.transcript.speakers { self.diarize(raw.as_deref().unwrap_or(&samples))? } else { Vec::new() };
+        drop(raw);
+        notkara_asr::assign_speakers(&mut transcript, &turns);
+        let lang = if transcript.language.is_empty() { self.language(entry) } else { transcript.language.clone() };
+        let text = transcript.to_text_with_speakers(|n| text::speaker_label(&lang, n));
         let name = format!("{}.txt", entry.basename);
         write_text(&self.data_dir.join(&entry.folder).join(&name), &text)?;
         entry.files.transcript = Some(Self::rel(entry, &name));
@@ -453,6 +622,38 @@ impl Run<'_> {
             entry.language = Some(transcript.language);
         }
         Ok(text)
+    }
+
+    /// Speaker turns; a diarizer that fails (not because of a cancel) only costs the labels.
+    fn diarize(&self, samples: &[f32]) -> Result<Vec<crate::steps::SpeakerTurn>> {
+        let cancel = self.inner.cancel.clone();
+        let steps = self.inner.steps.clone();
+        let result = (|| {
+            if !steps.diarizer_cached() {
+                let mut p = self.progress(Stage::DownloadingDiarizer);
+                p(0.0);
+                steps.ensure_diarizer(&mut p, &cancel).context("cannot download the speaker model")?;
+                p(1.0);
+            }
+            let mut p = self.progress(Stage::Diarizing);
+            p(0.0);
+            let turns = steps.diarize(samples, &mut p, &cancel)?;
+            p(1.0);
+            Ok(turns)
+        })();
+        match result {
+            Err(e) if self.inner.cancelled() => Err(e),
+            Err(e) => {
+                log::warn!("telling speakers apart failed: {e:#}");
+                Ok(Vec::new())
+            }
+            ok => ok,
+        }
+    }
+
+    /// The entry's detected language, else the one set in the settings, else English.
+    fn language(&self, entry: &Entry) -> String {
+        entry.language.clone().or_else(|| self.cfg.transcript.language.clone()).unwrap_or_else(|| "en".into())
     }
 
     fn transcript_text(&self, entry: &Entry, text: Option<&str>) -> Result<String> {
@@ -480,7 +681,7 @@ impl Run<'_> {
             steps.ensure_llm_model(model, &mut p, &cancel).with_context(|| format!("cannot download {}", model.label()))?;
             p(1.0);
         }
-        let language = entry.language.clone().unwrap_or_else(|| "en".into());
+        let language = self.language(entry);
         let pretty = {
             let mut p = self.progress(Stage::Prettifying);
             p(0.0);
@@ -489,7 +690,13 @@ impl Run<'_> {
             r
         };
         let title = pretty.title.trim().trim_end_matches(['.', '!', '?', ':', ';', ',']).trim().to_string();
-        if !title.is_empty() {
+        // Re-creating missing notes keeps the names (and the title) the files already have.
+        let keep_names = self.regen && !entry.basename.is_empty();
+        if keep_names {
+            if entry.title.is_none() && !title.is_empty() {
+                entry.title = Some(title.clone());
+            }
+        } else if !title.is_empty() {
             let date = entry.recorded_at.map(|d| d.date()).unwrap_or_else(|| Local::now().date_naive());
             let wanted = titled_basename(date, &title);
             if wanted != entry.basename {
@@ -508,6 +715,7 @@ impl Run<'_> {
         if let Some(audio) = self.existing(entry.files.audio.as_ref())
             && audio.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
             && !title.is_empty()
+            && !keep_names
             && let Err(e) = steps.set_title_tag(&audio, &title)
         {
             log::warn!("cannot set the title tag of {}: {e:#}", audio.display());
@@ -537,7 +745,7 @@ impl Run<'_> {
     }
 
     fn step_pdf(&mut self, entry: &mut Entry, text: Option<&str>) -> Result<()> {
-        let language = entry.language.clone().unwrap_or_else(|| "en".into());
+        let language = self.language(entry);
         let prettified = (entry.prettify == StepStatus::Done).then(|| self.existing(entry.files.markdown.as_ref())).flatten();
         let (markdown, title) = match prettified {
             Some(md) => {
@@ -562,15 +770,21 @@ impl Run<'_> {
         let folder_abs = self.data_dir.join(&entry.folder);
         let mut p = self.progress(Stage::Typesetting);
         p(0.0);
-        let html = steps.render_html(&markdown, &meta, &style);
+        // When re-creating (`regen`), a file that is still there is kept as it is.
         let html_name = format!("{}.html", entry.basename);
-        write_text(&folder_abs.join(&html_name), &html)?;
+        let html_path = folder_abs.join(&html_name);
+        if !(self.regen && html_path.is_file()) {
+            let html = steps.render_html(&markdown, &meta, &style);
+            write_text(&html_path, &html)?;
+        }
         entry.files.html = Some(Self::rel(entry, &html_name));
         p(0.3);
-        let pdf = steps.render_pdf(&markdown, &meta, &style)?;
         let pdf_name = format!("{}.pdf", entry.basename);
         let pdf_path = folder_abs.join(&pdf_name);
-        craft_atomic::atomic_write(&pdf_path, &pdf).with_context(|| format!("cannot write {}", pdf_path.display()))?;
+        if !(self.regen && pdf_path.is_file()) {
+            let pdf = steps.render_pdf(&markdown, &meta, &style)?;
+            craft_atomic::atomic_write(&pdf_path, &pdf).with_context(|| format!("cannot write {}", pdf_path.display()))?;
+        }
         entry.files.pdf = Some(Self::rel(entry, &pdf_name));
         p(1.0);
         Ok(())

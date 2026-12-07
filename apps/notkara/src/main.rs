@@ -2,8 +2,10 @@
 //! into a daily journal (audio, transcript, notes, PDF). eframe/egui 0.37, English and Polish.
 //!
 //! Modules:
-//! - [`app`]: the window (status line, journal, settings sheet) and the engine connection
+//! - [`app`]: the window (status line, journal, settings sheet, notes viewer) and the engine
+//!   connection
 //! - [`settings`]: the settings sheet
+//! - [`viewer`]: the built-in Markdown notes viewer; [`markdown`] parses for it (unit-tested)
 //! - [`model`]: the view model (status line from events, journal grouped by day), unit-tested
 //! - [`i18n`]: catalogs in `i18n/*.toml`, `tr!`, CLDR plurals
 //! - [`demo`]: `NOTKARA_DEMO=1` plays a fake session to show every state
@@ -13,11 +15,14 @@
 
 mod app;
 mod demo;
+mod demo_notes;
 mod devshot;
 mod i18n;
+mod markdown;
 mod model;
 mod settings;
 mod style;
+mod viewer;
 
 /// The window and taskbar icon (the macOS .app carries its own .icns as well).
 fn icon() -> Option<eframe::egui::IconData> {

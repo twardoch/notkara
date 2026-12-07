@@ -1,6 +1,6 @@
 //! whisper.cpp transcription with a process-wide model cache.
 
-use crate::{Segment, Transcript};
+use crate::{Segment, Transcript, Word};
 use anyhow::{Context, Result, bail};
 use notkara_core::{Cancel, Progress, cancelled};
 use std::ffi::{c_int, c_void};
@@ -41,7 +41,8 @@ fn context(model_path: &Path) -> Result<Arc<WhisperContext>> {
     *slot = None;
     quiet_logs();
     // Metal on macOS (the `metal` feature sets the default); flash attention is faster on both
-    // Metal and CPU, and we do not use DTW token timestamps, which it disables.
+    // Metal and CPU. Word timing uses plain token timestamps (which work with it), not DTW
+    // token timestamps (which it disables).
     let params = WhisperContextParameters { flash_attn: true, ..Default::default() };
     let started = std::time::Instant::now();
     let ctx = WhisperContext::new_with_params(model_path, params)
@@ -166,6 +167,8 @@ pub fn transcribe(
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
+    // Per-token t0/t1, for word timing (speaker assignment). Cheap; works with flash attention.
+    params.set_token_timestamps(true);
 
     let mut progress: Progress = progress;
     let progress_ptr: *mut Progress = &mut progress;
@@ -192,14 +195,22 @@ pub fn transcribe(
     } else {
         language
     };
+    let eot = ctx.token_eot();
     let mut segments = Vec::new();
     for seg in state.as_iter() {
         let text = seg.to_str_lossy().map_err(|e| anyhow::anyhow!("{e:?}")).context("reading segment text")?;
-        segments.push(Segment {
-            start_secs: seg.start_timestamp() as f64 / 100.0,
-            end_secs: seg.end_timestamp() as f64 / 100.0,
-            text: text.trim().to_string(),
+        let (start_secs, end_secs) = (seg.start_timestamp() as f64 / 100.0, seg.end_timestamp() as f64 / 100.0);
+        let tokens = (0..seg.n_tokens()).filter_map(|i| seg.get_token(i)).filter_map(|tok| {
+            let d = tok.token_data();
+            // Special tokens ([_BEG_], timestamps, EOT, …) have ids at or above EOT.
+            if d.id >= eot {
+                return None;
+            }
+            let bytes = tok.to_bytes().ok()?;
+            Some((bytes.to_vec(), d.t0 as f64 / 100.0, d.t1 as f64 / 100.0))
         });
+        let words = words_from_tokens(tokens, start_secs, end_secs);
+        segments.push(Segment { start_secs, end_secs, text: text.trim().to_string(), words, speaker: None });
     }
     let audio_secs = samples.len() as f64 / 16_000.0;
     let elapsed = started.elapsed().as_secs_f64();
@@ -212,9 +223,102 @@ pub fn transcribe(
     Ok(Transcript { language, segments })
 }
 
+/// Words from `(bytes, t0, t1)` tokens: a token whose bytes start with a space begins a new
+/// word, any other token continues the current one. Bytes are joined before decoding, because
+/// BPE tokens can split a UTF-8 character (Polish diacritics). Times are clamped to the
+/// segment and made non-decreasing.
+fn words_from_tokens(tokens: impl IntoIterator<Item = (Vec<u8>, f64, f64)>, seg_start: f64, seg_end: f64) -> Vec<Word> {
+    let seg_end = seg_end.max(seg_start);
+    let mut words: Vec<Word> = Vec::new();
+    let mut current: Option<(Vec<u8>, f64, f64)> = None;
+    let finish = |w: Option<(Vec<u8>, f64, f64)>, words: &mut Vec<Word>| {
+        if let Some((bytes, start, end)) = w {
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            if !text.is_empty() {
+                let floor = words.last().map_or(seg_start, |w| w.start);
+                let start = start.clamp(seg_start, seg_end).max(floor);
+                let end = end.clamp(start, seg_end);
+                words.push(Word { start, end, text });
+            }
+        }
+    };
+    for (bytes, t0, t1) in tokens {
+        if bytes.is_empty() {
+            continue;
+        }
+        match current.as_mut() {
+            Some((buf, _, end)) if bytes[0] != b' ' => {
+                buf.extend_from_slice(&bytes);
+                *end = end.max(t1);
+            }
+            _ => {
+                finish(current.take(), &mut words);
+                current = Some((bytes, t0, t1.max(t0)));
+            }
+        }
+    }
+    finish(current.take(), &mut words);
+    reanchor_long_words(&mut words);
+    words
+}
+
+/// A word longer than this has a smeared timestamp, not a slow speaker.
+const MAX_WORD_SECS: f64 = 1.5;
+
+/// whisper.cpp stretches the first token(s) of a segment over the silence (or hold music)
+/// before the speech, e.g. `Dzień[0.0–13.6] dobry,[13.6–25.1] mówi[25.1–25.4]`. Re-anchor each
+/// over-long word right before the word that follows it, with a length estimated from its
+/// letters (a last word keeps its start instead).
+fn reanchor_long_words(words: &mut [Word]) {
+    let estimate = |w: &Word| (0.08 * w.text.chars().count() as f64).clamp(0.2, 1.0);
+    for i in (0..words.len()).rev() {
+        if words[i].end - words[i].start <= MAX_WORD_SECS {
+            continue;
+        }
+        let len = estimate(&words[i]);
+        if let Some(next_start) = words.get(i + 1).map(|n| n.start) {
+            let end = next_start.max(words[i].start);
+            words[i].start = (end - len).max(words[i].start);
+            words[i].end = end;
+        } else {
+            words[i].end = words[i].start + len;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_join_split_utf8_and_punctuation() {
+        // "Dzień" split inside "ń" (0xC5 0x84), "," and "!" attached, a lone space ignored.
+        let toks = vec![
+            (b" Dzie\xC5".to_vec(), 0.0, 0.3),
+            (b"\x84".to_vec(), 0.3, 0.4),
+            (b",".to_vec(), 0.4, 0.4),
+            (b" dobry".to_vec(), 0.5, 0.9),
+            (b"!".to_vec(), 0.9, 1.0),
+            (b" ".to_vec(), 1.0, 1.0),
+        ];
+        let words = words_from_tokens(toks, 0.0, 1.0);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["Dzień,", "dobry!"]);
+        assert_eq!((words[0].start, words[0].end), (0.0, 0.4));
+        assert_eq!((words[1].start, words[1].end), (0.5, 1.0));
+        // Smeared timestamps at a segment start are re-anchored before the next word.
+        let toks = vec![
+            (b" Dzie\xC5\x84".to_vec(), 0.0, 13.6),
+            (b" dobry,".to_vec(), 13.6, 25.1),
+            (b" m\xC3\xB3wi".to_vec(), 25.1, 25.4),
+        ];
+        let words = words_from_tokens(toks, 0.0, 26.0);
+        let spans: Vec<(f64, f64)> = words.iter().map(|w| ((w.start * 100.0).round() / 100.0, (w.end * 100.0).round() / 100.0)).collect();
+        assert_eq!(spans, [(24.22, 24.62), (24.62, 25.1), (25.1, 25.4)]);
+        // Clamped into the segment.
+        let words = words_from_tokens(vec![(b" a".to_vec(), 4.0, 9.0)], 5.0, 6.0);
+        assert_eq!((words[0].start, words[0].end), (5.0, 6.0));
+    }
 
     #[test]
     fn threads() {

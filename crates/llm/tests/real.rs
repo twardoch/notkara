@@ -5,6 +5,7 @@
 //! * Through the worker process (default features): `cargo build -p notkara-llm-worker &&
 //!   cargo test -p notkara-llm --test real -- --ignored --nocapture worker`
 //! * Apple Foundation Models: either way, test `apple_foundation`.
+//! * Faithfulness over a folder of transcripts, any model: test `cleanup_files` (see its doc).
 
 use notkara_core::{Cancel, GgufModel, LlmChoice};
 use notkara_llm::{available, cached_model, prettify, unavailable_reason};
@@ -108,4 +109,66 @@ fn apple_foundation_long() {
     let p = prettify(choice, &long, "pl", &mut |_| {}, &cancel).expect("prettify");
     println!("===== Apple long {:.1?} =====\n{}", started.elapsed(), p.markdown);
     assert!(p.markdown.starts_with(&format!("# {}\n", p.title)));
+}
+
+/// Clean-verbatim run over a folder of transcripts, with the faithfulness metrics of each whole
+/// document. Settings (environment):
+///
+/// * `NOTKARA_CLEANUP_MODEL`: `apple` (default), `qwen3-4b`, `nemotron-bolt-e2b` or `lfm3-1.7b`
+///   (GGUF runs in the worker unless the `llama` feature is on; set `NOTKARA_LLM_WORKER`);
+/// * `NOTKARA_CLEANUP_DIR`: folder of `*.txt` transcripts (default: the fixtures); files named
+///   `*_en.txt` are English, the rest Polish;
+/// * `NOTKARA_CLEANUP_OUT`: folder to write the `.md` results to (optional).
+///
+/// Run with `RUST_LOG=notkara_llm=info` to see the per-chunk guard metrics.
+#[test]
+#[ignore]
+fn cleanup_files() {
+    use notkara_llm::{guard, prepass::prepass};
+    let _ = env_logger::builder().is_test(true).try_init();
+    let model = std::env::var("NOTKARA_CLEANUP_MODEL").unwrap_or_else(|_| "apple".into());
+    let choice = match model.as_str() {
+        "apple" => LlmChoice::AppleFoundation,
+        "qwen3-4b" => LlmChoice::Gguf(GgufModel::Qwen3_4B),
+        "nemotron-bolt-e2b" => LlmChoice::Gguf(GgufModel::NemotronBoltE2B),
+        "lfm3-1.7b" => LlmChoice::Gguf(GgufModel::Lfm3_1_7B),
+        other => panic!("unknown model {other}"),
+    };
+    assert!(available(choice), "{:?}", unavailable_reason(choice));
+    let dir = std::env::var("NOTKARA_CLEANUP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"));
+    let out = std::env::var("NOTKARA_CLEANUP_OUT").ok().map(std::path::PathBuf::from);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+        .collect();
+    files.sort();
+    let cancel: Cancel = Arc::new(AtomicBool::new(false));
+    let mut failures = Vec::new();
+    for file in files {
+        let name = file.file_stem().unwrap().to_string_lossy().to_string();
+        let lang = if name.ends_with("_en") { "en" } else { "pl" };
+        let text = std::fs::read_to_string(&file).unwrap();
+        let started = Instant::now();
+        let p = prettify(choice, &text, lang, &mut |_| {}, &cancel).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let m = guard::measure(&prepass(&text, lang), &p.markdown);
+        let heads = p.markdown.lines().filter(|l| l.starts_with("## ")).count();
+        println!(
+            "RESULT {model} {name}: {:.1}s title {:?}, {heads} heading(s), {m}",
+            started.elapsed().as_secs_f32(),
+            p.title
+        );
+        if let Some(out) = &out {
+            std::fs::create_dir_all(out).unwrap();
+            std::fs::write(out.join(format!("{model}-{name}.md")), &p.markdown).unwrap();
+        }
+        assert!(p.markdown.starts_with(&format!("# {}\n", p.title)));
+        assert!(!p.markdown.contains("<think>") && !p.markdown.contains("```") && !p.markdown.contains("\"\"\""));
+        if !m.passes() {
+            failures.push(format!("{name}: {m}"));
+        }
+    }
+    assert!(failures.is_empty(), "documents failing the guard: {failures:?}");
 }

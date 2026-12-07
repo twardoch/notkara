@@ -31,6 +31,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: notkara-${{ matrix.name }}
-          path: dist/Notkara-*
+          # macOS with --no-dmg leaves only dist/Notkara.app
+          path: |
+            dist/Notkara-*
+            dist/Notkara.app
           if-no-files-found: error
           retention-days: 14

@@ -6,7 +6,7 @@ use crate::resample::{StreamResampler, mp3_target_rate};
 use anyhow::{Context, Result, anyhow};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use id3::TagLike;
-use mp3lame_encoder::{Builder, Encoder, FlushNoGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
+use mp3lame_encoder::{Builder, Encoder, FlushGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
 use notkara_core::{Cancel, Mp3Quality, Progress, cancelled};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
@@ -68,6 +68,78 @@ fn to_stereo(input: &[f32], from: usize, out: &mut Vec<f32>) {
     }
 }
 
+/// Streaming LAME encoder writing to a temporary file beside the destination; renamed into
+/// place by [`Mp3Writer::finish`] (dropped unfinished, the temporary file is removed).
+pub(crate) struct Mp3Writer {
+    encoder: Encoder,
+    channels: usize,
+    tmp: TempOut,
+    writer: BufWriter<std::fs::File>,
+    mp3buf: Vec<u8>,
+}
+
+impl Mp3Writer {
+    pub(crate) fn new(dst: &Path, rate: u32, channels: usize, quality: Mp3Quality) -> Result<Self> {
+        let encoder = build_encoder(rate, channels as u8, quality)?;
+        let tmp = TempOut::beside(dst)?;
+        let file = tmp.create()?;
+        Ok(Self {
+            encoder,
+            channels,
+            tmp,
+            writer: BufWriter::with_capacity(1 << 20, file),
+            mp3buf: Vec::new(),
+        })
+    }
+
+    /// Encode interleaved samples (`channels` per frame).
+    pub(crate) fn write(&mut self, pcm: &[f32]) -> Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        let frames = pcm.len() / self.channels;
+        self.mp3buf.clear();
+        self.mp3buf.reserve(frames * 5 / 4 + 7200);
+        let res = if self.channels == 1 {
+            self.encoder.encode_to_vec(MonoPcm(pcm), &mut self.mp3buf)
+        } else {
+            self.encoder.encode_to_vec(InterleavedPcm(pcm), &mut self.mp3buf)
+        };
+        res.map_err(|e| anyhow!("LAME: encoding failed: {e:?}"))?;
+        self.writer.write_all(&self.mp3buf).context("cannot write MP3 data")
+    }
+
+    /// Flush, write the LAME tag and ID3 `tags`, then rename into place.
+    pub(crate) fn finish(mut self, tags: &Mp3Tags<'_>, cancel: &Cancel) -> Result<()> {
+        self.mp3buf.clear();
+        self.mp3buf.reserve(7200);
+        self.encoder
+            // `FlushGap` (lame_encode_flush) pads and emits the final partial frame; `FlushNoGap`
+            // is for chaining files and leaves up to ~50 ms of the tail in the encoder.
+            .flush_to_vec::<FlushGap>(&mut self.mp3buf)
+            .map_err(|e| anyhow!("LAME: flush failed: {e:?}"))?;
+        self.writer.write_all(&self.mp3buf).context("cannot write MP3 data")?;
+        let mut file =
+            self.writer.into_inner().map_err(|e| anyhow!("cannot write MP3 data: {}", e.error()))?;
+
+        // Replace the placeholder first frame with the final Xing/LAME tag (accurate duration
+        // and gapless info for players).
+        let mut lame_tag = Vec::with_capacity(self.encoder.lame_tag_size().max(1));
+        if self.encoder.lame_tag_encode_to_vec(&mut lame_tag).is_some() {
+            file.seek(SeekFrom::Start(0)).context("cannot seek MP3")?;
+            file.write_all(&lame_tag).context("cannot write LAME tag")?;
+        }
+        file.sync_all().context("cannot sync MP3")?;
+        drop(file);
+
+        write_tags(self.tmp.path(), tags, true)?;
+        if cancelled(cancel) {
+            return Err(cancelled_error());
+        }
+        self.tmp.commit()
+    }
+}
+
 /// Decode `src`, encode MP3 at `dst` (temporary file, then rename), with optional tags.
 pub(crate) fn convert(
     src: &Path,
@@ -84,32 +156,12 @@ pub(crate) fn convert(
     let in_rate = source.sample_rate;
     let out_rate = mp3_target_rate(in_rate);
     let total = source.total_frames;
-    let mut encoder = build_encoder(out_rate, out_ch as u8, quality)?;
+    let mut out = Mp3Writer::new(dst, out_rate, out_ch, quality)?;
     let mut resampler = if out_rate != in_rate {
         log::info!("{}: resampling {in_rate} Hz → {out_rate} Hz for MP3", src.display());
         Some(StreamResampler::new(in_rate, out_rate, out_ch)?)
     } else {
         None
-    };
-
-    let tmp = TempOut::beside(dst)?;
-    let file = tmp.create()?;
-    let mut writer = BufWriter::with_capacity(1 << 20, file);
-    let mut mp3buf: Vec<u8> = Vec::new();
-    let mut encode = |pcm: &[f32], writer: &mut BufWriter<std::fs::File>| -> Result<()> {
-        if pcm.is_empty() {
-            return Ok(());
-        }
-        let frames = pcm.len() / out_ch;
-        mp3buf.clear();
-        mp3buf.reserve(frames * 5 / 4 + 7200);
-        let res = if out_ch == 1 {
-            encoder.encode_to_vec(MonoPcm(pcm), &mut mp3buf)
-        } else {
-            encoder.encode_to_vec(InterleavedPcm(pcm), &mut mp3buf)
-        };
-        res.map_err(|e| anyhow!("LAME: encoding failed: {e:?}"))?;
-        writer.write_all(&mp3buf).context("cannot write MP3 data")
     };
 
     progress(0.0);
@@ -127,40 +179,17 @@ pub(crate) fn convert(
             block
         };
         match resampler.as_mut() {
-            Some(rs) => rs.push(pcm, &mut |out| encode(out, &mut writer))?,
-            None => encode(pcm, &mut writer)?,
+            Some(rs) => rs.push(pcm, &mut |o| out.write(o))?,
+            None => out.write(pcm)?,
         }
         if let Some(t) = total.filter(|&t| t > 0) {
             progress((done as f64 / t as f64).min(0.99) as f32);
         }
     }
     if let Some(rs) = resampler.take() {
-        rs.finish(&mut |out| encode(out, &mut writer))?;
+        rs.finish(&mut |o| out.write(o))?;
     }
-    drop(encode);
-    mp3buf.clear();
-    mp3buf.reserve(7200);
-    encoder
-        .flush_to_vec::<FlushNoGap>(&mut mp3buf)
-        .map_err(|e| anyhow!("LAME: flush failed: {e:?}"))?;
-    writer.write_all(&mp3buf).context("cannot write MP3 data")?;
-    let mut file = writer.into_inner().map_err(|e| anyhow!("cannot write MP3 data: {}", e.error()))?;
-
-    // Replace the placeholder first frame with the final Xing/LAME tag (accurate duration
-    // and gapless info for players).
-    let mut lame_tag = Vec::with_capacity(encoder.lame_tag_size().max(1));
-    if encoder.lame_tag_encode_to_vec(&mut lame_tag).is_some() {
-        file.seek(SeekFrom::Start(0)).context("cannot seek MP3")?;
-        file.write_all(&lame_tag).context("cannot write LAME tag")?;
-    }
-    file.sync_all().context("cannot sync MP3")?;
-    drop(file);
-
-    write_tags(tmp.path(), tags, true)?;
-    if cancelled(cancel) {
-        return Err(cancelled_error());
-    }
-    tmp.commit()?;
+    out.finish(tags, cancel)?;
     progress(1.0);
     Ok(())
 }

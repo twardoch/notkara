@@ -8,23 +8,35 @@ of [craft-anything](https://github.com/storytold/craft-anything) and
 about (say a Zoom Instamic that mounts as `/Volumes/INSTAMIC`), it picks up the recordings it
 hasn't seen yet and, depending on your settings:
 
-- **Audio** — copies each recording into the day's folder as `YYYY-MM-DD-HHMMSS-VOLUME.wav`,
-  either as is or converted to a good-quality MP3 (LAME VBR).
+- **Import audio** — copies each recording into the day's folder as
+  `YYYY-MM-DD-HHMMSS-VOLUME.*`: either the **Original** file, or (the default) a **Clean** MP3 of
+  the cleaned-up sound: denoised (DeepFilterNet), loudness-normalized, gently leveled. Optionally
+  **removes it from the recorder** once it's imported, verified and every step is done.
 - **Transcript** — transcribes it locally with Whisper (whisper.cpp) into a `.txt`. Multilingual;
   Polish and English work well. The model is downloaded on first use into the standard Hugging
-  Face cache (`~/.cache/huggingface/hub`, or `HF_HOME` / `HF_HUB_CACHE`).
+  Face cache (`~/.cache/huggingface/hub`, or `HF_HOME` / `HF_HUB_CACHE`). Before transcribing it
+  can **clean up the sound** (loudness, leveling, denoising only when the recording is noisy) and
+  **tell speakers apart** (pyannote community-1 via speakrs), labelling turns `Speaker 1:` /
+  `Mówca 1:`.
   - **Prettify** — a small local LLM turns the transcript into structured Markdown (`.md`) and
     gives it a short title (up to four words). The recording's files are then renamed
-    `YYYY-MM-DD-short-title.*`. Choose Apple's on-device Foundation Model (macOS 26+) or a GGUF
-    model run with llama.cpp: Qwen3 4B (2.5 GB, the most faithful), LFM3 1.7B (1.1 GB, fastest,
-    but tends to invent details) or Nemotron 3.5 Bolt E2B (4.1 GB, slowest). GGUF models run in a
+    `YYYY-MM-DD-short-title.*`. Choose a GGUF model run with llama.cpp: Qwen3 4B (2.5 GB, the
+    default and the most faithful), LFM3 1.7B (1.1 GB, fastest, but tends to invent details) or
+    Nemotron 3.5 Bolt E2B (4.1 GB, slowest); or, on macOS 26+, Apple's on-device Foundation Model
+    (quick, but it may change words and does not support Polish). GGUF models run in a
     separate helper, `notkara-llm-worker`, which must sit next to the app.
 - **PDF notes** — typesets the notes as a book-like PDF and a print-ready HTML page: three themes
-  (Renaissance, Textbook, Modern), A4/A5/Letter/Legal, portrait or landscape, running heads and
+  (Textbook, the default; Renaissance; Modern), A4/A5/Letter/Legal, portrait or landscape, running heads and
   folios.
   - **Share PDF** — also copies the PDF to a folder of your choice (e.g. Dropbox).
 
-Nothing leaves your computer. The recorder is only ever read, never changed.
+Nothing leaves your computer. The recorder is only read, unless you turn on "Remove from
+recorder".
+
+On startup Notkara checks `notkara.json` against the daily folders and the connected recorders:
+it re-makes derived files you deleted (only those, and only if the audio is there), adopts audio
+it finds in daily folders, and forgets entries that are gone everywhere. "Open notes" shows the
+Markdown right in the app; the PDF icon opens the PDF, or makes it first if it's missing.
 
 ## Where things go
 
@@ -108,8 +120,9 @@ shaders (about half a minute); macOS caches them afterwards.
 | `apps/notkara-llm-worker` | runs GGUF models out of process (llama.cpp and whisper.cpp bundle different ggml versions) |
 | `crates/engine` | recorder watching and the pipeline |
 | `crates/core` | settings, naming, `notkara.json`, volumes |
-| `crates/audio` | copy, MP3, recording time, decoding |
-| `crates/asr` | Whisper transcription, model cache |
+| `crates/audio` | copy, MP3, recording time, decoding, sound cleanup (loudness, leveler, denoise) |
+| `crates/asr` | Whisper transcription, word timing, speaker assignment, model cache |
+| `crates/diarize` | telling speakers apart (speakrs) |
 | `crates/llm` | prettify and title (llama.cpp, Apple Foundation Models) |
 | `crates/notes` | Markdown → HTML and PDF (Typst), themes |
 
@@ -119,4 +132,5 @@ The design notes are in [docs/PLAN.md](docs/PLAN.md).
 
 Apache-2.0. Bundled fonts are under the SIL Open Font License: Inter for the interface
 (`apps/notkara/assets/fonts`); EB Garamond, Source Serif 4, Source Sans 3 and Inter for the notes
-(`crates/notes/assets/fonts`).
+(`crates/notes/assets/fonts`). The speaker models (`avencera/speakrs-models`, pyannote
+segmentation and WeSpeaker embeddings) are CC-BY-4.0 / MIT; DeepFilterNet is MIT/Apache-2.0.

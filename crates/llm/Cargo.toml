@@ -24,6 +24,8 @@ serde_json.workspace = true
 # Downloads into the standard Hugging Face hub cache (async API driven by our own runtime so a
 # download can be cancelled by dropping its future).
 hf-hub.workspace = true
+# Chunks the transcript on paragraph / sentence / word boundaries, sized in model tokens.
+text-splitter = "0.33"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
 # Renders the GGUF's own Jinja chat template (llama.cpp's built-in templater only knows a fixed
 # list of formats and cannot pass `enable_thinking`).

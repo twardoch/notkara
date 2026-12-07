@@ -188,6 +188,121 @@ pub fn ensure_model(model: AsrModel, progress: Progress, cancel: &Cancel) -> Res
     }
 }
 
+/// The snapshot directory of `repo` at the commit `revision` if every one of `files` (paths
+/// relative to the repo root) is fully downloaded there. Never touches the network.
+pub fn cached_snapshot(repo: &str, revision: &str, files: &[String]) -> Option<PathBuf> {
+    snapshot_if_complete(&hub_cache_dir(), repo, revision, files)
+}
+
+fn snapshot_if_complete(cache: &Path, repo: &str, revision: &str, files: &[String]) -> Option<PathBuf> {
+    let dir = repo_dir(cache, repo).join("snapshots").join(revision);
+    files.iter().all(|f| is_complete(&dir.join(f))).then_some(dir)
+}
+
+/// Download `files` of `repo` at the commit `revision` into the standard hub cache (skipping
+/// those already there) and return the snapshot directory `<cache>/models--…/snapshots/<revision>`.
+///
+/// `revision` should be a full commit hash, so the cached snapshot never changes under us.
+/// Files are fetched one at a time: hf-hub's `snapshot_download` deadlocks on its blob locks
+/// when a repo holds identical files under several paths (speakrs-models does). Reports the
+/// byte fraction across all files (sizes from one `paths-info` request); honours `cancel`
+/// like [`ensure_model`].
+pub fn download_snapshot(repo: &str, revision: &str, files: &[String], progress: Progress, cancel: &Cancel) -> Result<PathBuf> {
+    let cache = hub_cache_dir();
+    let snapshot = repo_dir(&cache, repo).join("snapshots").join(revision);
+    let missing: Vec<&String> = files.iter().filter(|f| !is_complete(&snapshot.join(f))).collect();
+    if missing.is_empty() {
+        progress(1.0);
+        return Ok(snapshot);
+    }
+    if cancelled(cancel) {
+        bail!("cancelled");
+    }
+    log::info!("downloading {} of {} files of {repo}@{revision} into {}", missing.len(), files.len(), cache.display());
+    let client = hf_hub::HFClient::builder()
+        .cache_dir(&cache)
+        .build()
+        .context("creating the Hugging Face client")?;
+    let (owner, name) = hf_hub::split_id(repo);
+    let handle = client.model(owner, name);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting the download runtime")?;
+    progress(0.0);
+
+    // Sizes for byte-weighted progress; without them every file counts the same.
+    let sizes: std::collections::HashMap<String, u64> = runtime
+        .block_on(
+            handle
+                .get_paths_info()
+                .paths(missing.iter().map(|f| f.to_string()).collect())
+                .revision(revision.to_string())
+                .send(),
+        )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter_map(|e| match e {
+                    hf_hub::repository::RepoTreeEntry::File { path, size, .. } => Some((path, size)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let weight = |f: &str| sizes.get(f).copied().filter(|&s| s > 0).unwrap_or(if sizes.is_empty() { 1 } else { 1024 });
+    let total: u64 = missing.iter().map(|f| weight(f)).sum::<u64>().max(1);
+
+    let mut done: u64 = 0;
+    let mut last = -1.0f32;
+    for file in missing {
+        let state = Arc::new(DownloadState::default());
+        let outcome = runtime.block_on(async {
+            let download = handle
+                .download_file()
+                .filename(file.as_str())
+                .revision(revision.to_string())
+                .progress(hf_hub::progress::Progress::from(Arc::clone(&state)))
+                .send();
+            tokio::pin!(download);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    result = &mut download => break Some(result),
+                    _ = tick.tick() => {
+                        if cancelled(cancel) {
+                            break None;
+                        }
+                        let f = ((done as f64 + state.fraction() as f64 * weight(file) as f64) / total as f64).min(0.999) as f32;
+                        if f > last {
+                            progress(f);
+                            last = f;
+                        }
+                    }
+                }
+            }
+        });
+        match outcome {
+            Some(result) => {
+                result.with_context(|| format!("downloading {file} from huggingface.co/{repo}@{revision} into {}", cache.display()))?;
+            }
+            None => {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+                remove_incomplete(&repo_dir(&cache, repo));
+                bail!("cancelled");
+            }
+        }
+        done += weight(file);
+    }
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    let Some(dir) = snapshot_if_complete(&cache, repo, revision, files) else {
+        let missing: Vec<&str> = files.iter().filter(|f| !is_complete(&snapshot.join(f))).map(String::as_str).take(5).collect();
+        bail!("huggingface.co/{repo}@{revision} is missing {}", missing.join(", "));
+    };
+    progress(1.0);
+    Ok(dir)
+}
+
 /// Delete partial blobs (`blobs/*.incomplete`) left by an aborted download.
 fn remove_incomplete(repo_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(repo_dir.join("blobs")) else { return };
@@ -255,6 +370,21 @@ mod tests {
         // Falls back to another snapshot when refs/main points elsewhere.
         std::fs::write(repo.join("refs/main"), "def456\n").unwrap();
         assert_eq!(find_in_cache(&cache, "ggerganov/whisper.cpp", "m.bin"), Some(snap.join("m.bin")));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn snapshot_complete_only_with_every_file() {
+        let cache = scratch("snapshot");
+        let files = vec!["a.bin".to_string(), "b.mlmodelc/model.mil".to_string()];
+        assert_eq!(snapshot_if_complete(&cache, "o/r", "rev1", &files), None);
+        let snap = repo_dir(&cache, "o/r").join("snapshots").join("rev1");
+        std::fs::create_dir_all(snap.join("b.mlmodelc")).unwrap();
+        std::fs::write(snap.join("a.bin"), b"x").unwrap();
+        assert_eq!(snapshot_if_complete(&cache, "o/r", "rev1", &files), None);
+        std::fs::write(snap.join("b.mlmodelc/model.mil"), b"x").unwrap();
+        assert_eq!(snapshot_if_complete(&cache, "o/r", "rev1", &files), Some(snap));
+        assert_eq!(snapshot_if_complete(&cache, "o/r", "rev2", &files), None);
         let _ = std::fs::remove_dir_all(&cache);
     }
 

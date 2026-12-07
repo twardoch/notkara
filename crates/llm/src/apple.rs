@@ -1,7 +1,7 @@
 //! Apple Foundation Models backend (macOS only), through the Swift bridge in
 //! `swift/AppleFM.swift` that `build.rs` compiles into a static library.
 
-use crate::{Backend, ContextExceeded};
+use crate::{Backend, ContextExceeded, Decoding};
 use anyhow::{Result, anyhow, bail};
 use notkara_core::Cancel;
 use std::ffi::{CStr, CString, c_char};
@@ -57,6 +57,12 @@ impl Backend for AppleFm {
         })
     }
 
+    /// Chunking measures characters / 4: the system tokenizer is an async call per measurement
+    /// (text-splitter measures many times) and missing before macOS 26.4.
+    fn chunk_size(&self, text: &str) -> usize {
+        text.chars().count().div_ceil(4)
+    }
+
     fn count_tokens(&self, text: &str) -> usize {
         let n = CString::new(text).map(|c| unsafe { nk_fm_token_count(c.as_ptr()) }).unwrap_or(-1);
         // Systems before 26.4 cannot count; estimate conservatively (Polish ≈ 3 chars/token).
@@ -68,16 +74,19 @@ impl Backend for AppleFm {
         system: &str,
         user: &str,
         max_tokens: usize,
+        _decoding: Decoding,
         cancel: &Cancel,
         progress: &mut dyn FnMut(f32),
     ) -> Result<String> {
         let instructions = CString::new(system.replace('\0', ""))?;
         let prompt = CString::new(user.replace('\0', ""))?;
         let mut status = 0i32;
+        // Always greedy (deterministic; as faithful as temperature 0.3 in tests). A negative
+        // temperature tells the bridge to use greedy sampling.
         // The flag is read (racily but harmlessly, one byte) by the Swift side while it waits.
         let cancel_ptr = cancel.as_ptr() as *const u8;
         let ptr = unsafe {
-            nk_fm_generate(instructions.as_ptr(), prompt.as_ptr(), 0.3, max_tokens as i64, cancel_ptr, &mut status)
+            nk_fm_generate(instructions.as_ptr(), prompt.as_ptr(), -1.0, max_tokens as i64, cancel_ptr, &mut status)
         };
         if ptr.is_null() {
             bail!("Apple Foundation Models returned nothing");

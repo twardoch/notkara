@@ -100,7 +100,8 @@ public func nk_fm_token_count(_ text: UnsafePointer<CChar>) -> Int64 {
     return -1
 }
 
-/// Generates a response. Returns a malloc'd UTF-8 string: the response when `*status == 0`,
+/// Generates a response (`temperature < 0`: greedy decoding). Returns a malloc'd UTF-8 string:
+/// the response when `*status == 0`,
 /// otherwise an error message (`*status`: 1 error, 2 cancelled, 3 context window exceeded,
 /// 4 unsupported language, 5 guardrail, 6 unavailable).
 @_cdecl("nk_fm_generate")
@@ -121,7 +122,9 @@ public func nk_fm_generate(
             // for transforming user-provided content like this.
             let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
             let session = LanguageModelSession(model: model, instructions: instr)
-            var options = GenerationOptions(temperature: temperature)
+            // A negative temperature asks for greedy (deterministic) decoding.
+            var options = temperature < 0 ? GenerationOptions() : GenerationOptions(temperature: temperature)
+            if temperature < 0 { options.sampling = .greedy }
             if maxTokens > 0 { options.maximumResponseTokens = Int(maxTokens) }
             let response = try await session.respond(to: text, options: options)
             return response.content

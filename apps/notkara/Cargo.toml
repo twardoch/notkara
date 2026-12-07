@@ -34,6 +34,7 @@ open = "5"
 sys-locale = "0.3"
 # The en/pl catalogs.
 toml = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 # The .exe icon.

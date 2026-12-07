@@ -16,6 +16,10 @@ pub(crate) enum Job {
     Process(Volume),
     File { path: PathBuf, volume_name: String },
     Redo(String),
+    /// Transcript (if missing), prettify, PDF and share for one entry, whatever the switches.
+    MakeNotes(String),
+    /// Check the data folder against the ToC and re-create missing files.
+    Reconcile,
 }
 
 impl Job {
@@ -24,7 +28,8 @@ impl Job {
         match (self, other) {
             (Job::Process(a), Job::Process(b)) => a.name == b.name,
             (Job::File { path: a, .. }, Job::File { path: b, .. }) => a == b,
-            (Job::Redo(a), Job::Redo(b)) => a == b,
+            (Job::Redo(a), Job::Redo(b)) | (Job::MakeNotes(a), Job::MakeNotes(b)) => a == b,
+            (Job::Reconcile, Job::Reconcile) => true,
             _ => false,
         }
     }
@@ -102,7 +107,7 @@ impl Inner {
             .collect())
     }
 
-    fn enqueue(&self, job: Job) {
+    pub(crate) fn enqueue(&self, job: Job) {
         let mut state = self.lock();
         if state.shutdown || state.running.as_ref().is_some_and(|r| r.same_as(&job)) || state.queue.iter().any(|q| q.same_as(&job)) {
             log::debug!("not queueing {job:?}: already queued or running");
@@ -140,6 +145,7 @@ pub(crate) fn spawn(
     volumes: Receiver<VolumeEvent>,
     volume_keepalive: Sender<VolumeEvent>,
 ) -> std::thread::JoinHandle<()> {
+    let data_dir = config.read().unwrap_or_else(|p| p.into_inner()).data_dir();
     let inner = Arc::new(Inner {
         config,
         steps,
@@ -162,7 +168,7 @@ pub(crate) fn spawn(
         .spawn(move || {
             // Keeps `volumes` connected when no watcher runs (a disconnected channel would spin).
             let _keepalive = volume_keepalive;
-            Control { inner, mounted: BTreeMap::new() }.run(&commands, &volumes);
+            Control { inner, mounted: BTreeMap::new(), data_dir }.run(&commands, &volumes);
         })
         .expect("spawn the control thread");
     handle
@@ -193,6 +199,8 @@ struct Control {
     inner: Arc<Inner>,
     /// Mounted volumes by name, with whether they counted as a recorder when last announced.
     mounted: BTreeMap<String, (Volume, bool)>,
+    /// The data folder of the settings last seen (a change queues a reconcile).
+    data_dir: PathBuf,
 }
 
 impl Control {
@@ -218,6 +226,8 @@ impl Control {
             Command::Process(v) => self.inner.enqueue(Job::Process(v)),
             Command::ProcessFile { path, volume_name } => self.inner.enqueue(Job::File { path, volume_name }),
             Command::Redo { entry_id } => self.inner.enqueue(Job::Redo(entry_id)),
+            Command::MakeNotes { entry_id } => self.inner.enqueue(Job::MakeNotes(entry_id)),
+            Command::Reconcile => self.inner.enqueue(Job::Reconcile),
             Command::Cancel => {
                 let mut state = self.inner.lock();
                 state.queue.clear();
@@ -267,6 +277,10 @@ impl Control {
 
     fn config_changed(&mut self) {
         let config = self.inner.config();
+        if config.data_dir() != self.data_dir {
+            self.data_dir = config.data_dir();
+            self.inner.enqueue(Job::Reconcile);
+        }
         {
             let mut state = self.inner.lock();
             if state.running.is_none()

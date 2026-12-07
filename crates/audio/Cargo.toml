@@ -16,7 +16,25 @@ symphonia = { version = "0.6", features = ["all"] }
 rubato = "5"
 mp3lame-encoder = "0.3"
 id3 = "1"
+serde.workspace = true
+ebur128 = "0.1.11"
+# Optional speech denoiser (DeepFilterNet3, pure Rust via tract; model embedded, 7.6 MB).
+# crates.io `deep_filter` is stale (0.2.5, no inference code), so it comes from git.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"], optional = true }
+ndarray = { version = "0.15", optional = true }
+# deep_filter asks for tract ^0.21.4 but does not compile against 0.21.5+ (API change);
+# pin the exact version its own lockfile uses. Not used directly.
+tract-core = { version = "=0.21.4", optional = true }
+tract-onnx = { version = "=0.21.4", optional = true }
+tract-pulse = { version = "=0.21.4", optional = true }
+tract-hir = { version = "=0.21.4", optional = true }
+
+[features]
+default = ["denoise"]
+# Neural denoising for the transcription path. Without it, `Denoise` behaves as `Off`.
+denoise = ["dep:deep_filter", "dep:ndarray", "dep:tract-core", "dep:tract-onnx", "dep:tract-pulse", "dep:tract-hir"]
 
 [dev-dependencies]
 hound = "3.5"
 tempfile = "3"
+serde_json.workspace = true

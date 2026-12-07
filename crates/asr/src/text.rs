@@ -13,12 +13,51 @@ const LOOP_RUN: usize = 3;
 
 /// Segments → paragraphs; see [`crate::Transcript::to_text`].
 pub(crate) fn to_text(segments: &[Segment]) -> String {
-    let kept = drop_loops(segments.iter().filter_map(clean).collect());
+    finish(paragraphs(&kept_lines(segments)))
+}
 
+/// Segments labelled by speaker → `Label: …` paragraphs; see
+/// [`crate::Transcript::to_text_with_speakers`].
+pub(crate) fn to_text_with_speakers(segments: &[Segment], label: &dyn Fn(u32) -> String) -> String {
+    let lines = kept_lines(segments);
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        // A run of lines by one speaker (an unlabelled line stays with the current speaker).
+        let speaker = segments[lines[i].idx].speaker;
+        let mut j = i + 1;
+        while j < lines.len() && segments[lines[j].idx].speaker.is_none_or(|s| Some(s) == speaker) {
+            j += 1;
+        }
+        let mut paras = paragraphs(&lines[i..j]);
+        if let (Some(n), Some(first)) = (speaker, paras.first_mut()) {
+            *first = format!("{}: {first}", label(n));
+        }
+        out.extend(paras);
+        i = j;
+    }
+    finish(out)
+}
+
+/// Cleaned segments with junk and decoding loops dropped.
+pub(crate) fn kept_lines(segments: &[Segment]) -> Vec<Line> {
+    drop_loops(segments.iter().enumerate().filter_map(|(i, s)| clean(i, s)).collect())
+}
+
+fn finish(paragraphs: Vec<String>) -> String {
+    if paragraphs.is_empty() {
+        return String::new();
+    }
+    paragraphs.join("\n\n") + "\n"
+}
+
+/// Lines → paragraphs: a new paragraph after a pause of [`PARAGRAPH_GAP_SECS`], or at a
+/// sentence end once a paragraph is long.
+fn paragraphs(lines: &[Line]) -> Vec<String> {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut prev_end: Option<f64> = None;
-    for Line { start, end, text } in kept {
+    for Line { start, end, text, .. } in lines {
         let gap = prev_end.is_some_and(|prev| start - prev >= PARAGRAPH_GAP_SECS);
         let full = ends_sentence(&current)
             && (count_sentences(&current) >= PARAGRAPH_MAX_SENTENCES
@@ -29,30 +68,28 @@ pub(crate) fn to_text(segments: &[Segment]) -> String {
         if !current.is_empty() {
             current.push(' ');
         }
-        current.push_str(&text);
-        prev_end = Some(end);
+        current.push_str(text);
+        prev_end = Some(*end);
     }
     if !current.is_empty() {
         paragraphs.push(current);
     }
-    if paragraphs.is_empty() {
-        return String::new();
-    }
-    paragraphs.join("\n\n") + "\n"
+    paragraphs
 }
 
-/// A cleaned segment.
+/// A cleaned segment; `idx` is its index in the input.
 #[derive(Debug, Clone)]
-struct Line {
+pub(crate) struct Line {
+    pub(crate) idx: usize,
     start: f64,
     end: f64,
     text: String,
 }
 
 /// Trimmed, whitespace-collapsed text of a segment, or `None` for junk.
-fn clean(seg: &Segment) -> Option<Line> {
+fn clean(idx: usize, seg: &Segment) -> Option<Line> {
     let text = seg.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!is_junk(&text)).then_some(Line { start: seg.start_secs, end: seg.end_secs, text })
+    (!is_junk(&text)).then_some(Line { idx, start: seg.start_secs, end: seg.end_secs, text })
 }
 
 /// Non-speech markers and well-known Whisper hallucinations.
@@ -128,12 +165,12 @@ fn normalize(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-fn is_sentence_end(c: char) -> bool {
+pub(crate) fn is_sentence_end(c: char) -> bool {
     matches!(c, '.' | '!' | '?' | '…')
 }
 
 /// Ends with sentence punctuation, possibly followed by closing quotes or brackets.
-fn ends_sentence(text: &str) -> bool {
+pub(crate) fn ends_sentence(text: &str) -> bool {
     text.trim_end()
         .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']'])
         .chars()
@@ -160,7 +197,24 @@ mod tests {
     use super::*;
 
     fn seg(start: f64, end: f64, text: &str) -> Segment {
-        Segment { start_secs: start, end_secs: end, text: text.into() }
+        Segment::new(start, end, text)
+    }
+
+    #[test]
+    fn speaker_paragraphs() {
+        let lab = |start, end, text: &str, speaker| Segment { speaker: Some(speaker), ..seg(start, end, text) };
+        let s = [
+            lab(0.0, 2.0, "Dzień dobry.", 1),
+            seg(2.0, 2.5, "[BLANK_AUDIO]"),
+            lab(2.5, 4.0, "Cześć, co słychać?", 2),
+            lab(4.0, 9.0, "Wszystko dobrze.", 1),
+            // Same speaker after a long pause: a continuation paragraph without a label.
+            lab(12.0, 13.0, "A u ciebie?", 1),
+        ];
+        assert_eq!(
+            to_text_with_speakers(&s, &|n| format!("Mówca {n}")),
+            "Mówca 1: Dzień dobry.\n\nMówca 2: Cześć, co słychać?\n\nMówca 1: Wszystko dobrze.\n\nA u ciebie?\n"
+        );
     }
 
     #[test]

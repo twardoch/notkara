@@ -36,6 +36,15 @@ pub fn accent(theme: Theme) -> Color32 {
     }
 }
 
+/// Reading text in the notes viewer: a warm near-black (near-white in dark mode), darker than
+/// egui's grey labels and softer than pure black.
+pub fn ink(theme: Theme) -> Color32 {
+    match theme {
+        Theme::Light => Color32::from_rgb(0x2C, 0x28, 0x24),
+        Theme::Dark => Color32::from_rgb(0xDE, 0xD9, 0xD1),
+    }
+}
+
 /// Amber for warnings.
 pub fn warning(theme: Theme) -> Color32 {
     match theme {
@@ -75,7 +84,7 @@ pub fn setup(ctx: &egui::Context) {
             let v = &mut style.visuals;
             let a = accent(theme);
             v.selection.bg_fill = a.gamma_multiply(if theme == Theme::Dark { 0.55 } else { 0.85 });
-            v.selection.stroke.color = if theme == Theme::Dark { Color32::WHITE } else { Color32::WHITE };
+            v.selection.stroke.color = Color32::WHITE;
             v.hyperlink_color = a;
             v.widgets.hovered.corner_radius = egui::CornerRadius::same(5);
             v.widgets.inactive.corner_radius = egui::CornerRadius::same(5);

@@ -1,5 +1,5 @@
-//! Notkara, headless: process a recorder or a file, re-run steps, watch for recorders, list and
-//! download models. Settings come from the app's config.toml; the flags override them for
+//! Notkara, headless: process a recorder or a file, re-run steps, make notes, check the journal,
+//! watch for recorders, list and download models. Settings come from the app's config.toml; the flags override them for
 //! one run only (nothing is saved).
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,14 +30,27 @@ struct Overrides {
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
     /// Do not copy the audio.
-    #[arg(long, global = true, conflicts_with = "mp3")]
+    #[arg(long, global = true, conflicts_with_all = ["clean", "original"])]
     no_audio: bool,
-    /// Copy the audio as MP3.
+    /// Import the audio as an MP3 of the cleaned-up sound (the default).
+    #[arg(long, global = true, alias = "mp3", conflicts_with = "original")]
+    clean: bool,
+    /// Import the recorder's file as it is.
     #[arg(long, global = true)]
-    mp3: bool,
+    original: bool,
+    /// Delete each recording from the recorder once it is imported, verified and every step is
+    /// done (never with --no-audio).
+    #[arg(long, global = true, conflicts_with = "no_audio")]
+    remove_from_recorder: bool,
     /// Do not transcribe (also no notes).
     #[arg(long, global = true)]
     no_transcript: bool,
+    /// Transcribe the audio as recorded (no denoising or loudness normalization).
+    #[arg(long, global = true)]
+    no_clean_audio: bool,
+    /// Do not tell speakers apart.
+    #[arg(long, global = true)]
+    no_speakers: bool,
     /// Do not prettify the transcript.
     #[arg(long, global = true)]
     no_prettify: bool,
@@ -79,6 +92,16 @@ enum Cmd {
     },
     /// Re-run the failed or newly enabled steps of an entry.
     Redo { entry_id: String },
+    /// Make the notes and PDF of an entry now (transcribes first if needed), even if
+    /// prettify or PDF are off.
+    Notes { entry_id: String },
+    /// Check the data folder against notkara.json: re-create missing files, prune entries with
+    /// nothing left, adopt unknown audio in daily folders.
+    Check {
+        /// Only report what would be done.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Wait for recorders and process them per the settings (Ctrl-C to stop).
     Watch,
     /// Show the settings file and the effective settings.
@@ -133,6 +156,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             run_job(config, Command::ProcessFile { path, volume_name })
         }
         Cmd::Redo { entry_id } => run_job(config, Command::Redo { entry_id }),
+        Cmd::Notes { entry_id } => run_job(config, Command::MakeNotes { entry_id }),
+        Cmd::Check { dry_run } => check(config, dry_run),
         Cmd::Watch => watch(config),
         Cmd::Config { json } => {
             match &settings_path {
@@ -180,9 +205,23 @@ fn apply(o: &Overrides, c: &mut Config) -> Result<()> {
     if o.no_audio {
         c.audio.enabled = false;
     }
-    if o.mp3 {
+    if o.clean {
         c.audio.enabled = true;
-        c.audio.format = AudioFormat::Mp3;
+        c.audio.format = AudioFormat::Clean;
+    }
+    if o.original {
+        c.audio.enabled = true;
+        c.audio.format = AudioFormat::Original;
+    }
+    if o.remove_from_recorder {
+        c.audio.enabled = true;
+        c.audio.remove_from_recorder = true;
+    }
+    if o.no_clean_audio {
+        c.transcript.clean_audio = false;
+    }
+    if o.no_speakers {
+        c.transcript.speakers = false;
     }
     if o.no_transcript {
         c.transcript.enabled = false;
@@ -260,12 +299,16 @@ fn stage_name(s: Stage) -> &'static str {
         Stage::Copying => "copying",
         Stage::Converting => "converting to MP3",
         Stage::Decoding => "decoding",
+        Stage::Cleaning => "cleaning up the sound",
+        Stage::DownloadingDiarizer => "downloading the speaker model",
+        Stage::Diarizing => "telling speakers apart",
         Stage::DownloadingAsrModel => "downloading the transcription model",
         Stage::Transcribing => "transcribing",
         Stage::DownloadingLlm => "downloading the language model",
         Stage::Prettifying => "prettifying",
         Stage::Typesetting => "typesetting",
         Stage::Sharing => "sharing",
+        Stage::Removing => "removing from the recorder",
     }
 }
 
@@ -286,7 +329,7 @@ fn steps_line(e: &Entry) -> String {
         mark(e.prettify),
         mark(e.pdf),
         mark(e.share)
-    )
+    ) + if e.removed_from_recorder_at.is_some() { "  (removed from the recorder)" } else { "" }
 }
 
 /// Prints progress to stderr without flooding it: a line per stage, then every 10 %.
@@ -396,7 +439,71 @@ fn print_event(printer: &mut ProgressPrinter, e: Event) {
             println!("{}: {done} done, {failed} failed{}", volume.name, if cancelled { ", cancelled" } else { "" })
         }
         Event::Error(msg) => eprintln!("error: {msg}"),
+        Event::Reconciled { regenerate, pruned, adopted } => {
+            if regenerate + pruned.len() + adopted > 0 {
+                eprintln!("checked the journal: {regenerate} to re-create, {} pruned, {adopted} adopted", pruned.len());
+            }
+        }
     }
+}
+
+/// `check`: reconcile the data folder (or, with `--dry-run`, only report).
+fn check(config: Config, dry_run: bool) -> Result<ExitCode> {
+    let report = notkara_engine::check(&config)?;
+    let mut out = std::io::stdout().lock();
+    for f in &report.missing {
+        writeln!(out, "missing   {f}")?;
+    }
+    for id in &report.pruned {
+        writeln!(out, "prune     {id}")?;
+    }
+    for f in &report.adopted {
+        writeln!(out, "adopt     {f}")?;
+    }
+    for id in &report.regenerate {
+        writeln!(out, "re-create {id}")?;
+    }
+    if report.is_empty() {
+        writeln!(out, "Everything is in place.")?;
+    }
+    drop(out);
+    if dry_run || report.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (engine, events) = Engine::start(Arc::new(RwLock::new(config)), false);
+    engine.send(Command::Reconcile);
+    let mut printer = ProgressPrinter::default();
+    let mut ok = true;
+    let mut waiting_for_job = false;
+    loop {
+        match events.recv() {
+            Ok(Event::Reconciled { regenerate, pruned, adopted }) => {
+                println!("{regenerate} to re-create, {} pruned, {adopted} adopted", pruned.len());
+                if regenerate == 0 {
+                    break;
+                }
+                waiting_for_job = true;
+            }
+            Ok(Event::Progress { index, total, file, stage, fraction, .. }) => printer.show(index, total, &file, stage, fraction),
+            Ok(Event::Error(msg)) => {
+                ok = false;
+                eprintln!("error: {msg}");
+            }
+            Ok(Event::JobFinished { done, failed, cancelled, .. }) => {
+                if !waiting_for_job {
+                    ok = false;
+                    break;
+                }
+                println!("{done} done, {failed} failed{}", if cancelled { ", cancelled" } else { "" });
+                ok &= failed == 0 && !cancelled;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => bail!("the engine stopped unexpectedly"),
+        }
+    }
+    engine.shutdown();
+    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn toc(config: &Config) -> Result<ExitCode> {

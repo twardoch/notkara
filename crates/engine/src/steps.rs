@@ -15,8 +15,9 @@ pub(crate) trait Steps: Send + Sync {
     fn recording_time(&self, path: &Path) -> Option<NaiveDateTime>;
     fn duration_secs(&self, path: &Path) -> Option<f64>;
     fn copy_original(&self, src: &Path, dst: &Path, progress: Progress, cancel: &Cancel) -> Result<()>;
+    /// "Clean" import: an MP3 of the cleaned-up sound (normalized, leveled, denoised) for listening.
     #[allow(clippy::too_many_arguments)]
-    fn convert_to_mp3(&self, src: &Path, dst: &Path, quality: Mp3Quality, title: Option<&str>, recorded: Option<NaiveDateTime>, progress: Progress, cancel: &Cancel) -> Result<()>;
+    fn export_clean_mp3(&self, src: &Path, dst: &Path, quality: Mp3Quality, title: Option<&str>, recorded: Option<NaiveDateTime>, progress: Progress, cancel: &Cancel) -> Result<()>;
     fn set_title_tag(&self, path: &Path, title: &str) -> Result<()>;
     fn asr_model_cached(&self, model: AsrModel) -> bool;
     fn ensure_asr_model(&self, model: AsrModel, progress: Progress, cancel: &Cancel) -> Result<PathBuf>;
@@ -29,7 +30,21 @@ pub(crate) trait Steps: Send + Sync {
     fn prettify(&self, choice: LlmChoice, transcript: &str, language: &str, progress: Progress, cancel: &Cancel) -> Result<Prettified>;
     fn render_html(&self, markdown: &str, meta: &NoteMeta, style: &NoteStyle) -> String;
     fn render_pdf(&self, markdown: &str, meta: &NoteMeta, style: &NoteStyle) -> Result<Vec<u8>>;
+    /// Clean up the sound before transcribing (`TranscriptAction::clean_audio`), on 16 kHz mono
+    /// samples.
+    /// Decode and clean up the sound (`TranscriptAction::clean_audio`): 16 kHz mono samples for
+    /// transcription, plus different ones for diarization when denoising was applied.
+    fn decode_clean(&self, path: &Path, progress: Progress, cancel: &Cancel) -> Result<(Vec<f32>, Option<Vec<f32>>)>;
+    /// Whether the diarization model(s) are already on disk.
+    fn diarizer_cached(&self) -> bool;
+    /// Download the diarization model(s) if needed.
+    fn ensure_diarizer(&self, progress: Progress, cancel: &Cancel) -> Result<()>;
+    /// Who speaks when (`TranscriptAction::speakers`), on 16 kHz mono samples. Empty: unknown.
+    fn diarize(&self, samples_16k: &[f32], progress: Progress, cancel: &Cancel) -> Result<Vec<SpeakerTurn>>;
 }
+
+/// One stretch of speech by one speaker (1-based), from diarization.
+pub(crate) use notkara_asr::SpeakerTurn;
 
 /// The real implementation: the other workspace crates.
 pub(crate) struct RealSteps;
@@ -56,8 +71,10 @@ impl Steps for RealSteps {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn convert_to_mp3(&self, src: &Path, dst: &Path, quality: Mp3Quality, title: Option<&str>, recorded: Option<NaiveDateTime>, progress: Progress, cancel: &Cancel) -> Result<()> {
-        notkara_audio::convert_to_mp3_tagged(src, dst, quality, &notkara_audio::Mp3Tags { title, recorded }, progress, cancel)
+    fn export_clean_mp3(&self, src: &Path, dst: &Path, quality: Mp3Quality, title: Option<&str>, recorded: Option<NaiveDateTime>, progress: Progress, cancel: &Cancel) -> Result<()> {
+        let stats = notkara_audio::export_clean_mp3(src, dst, quality, &notkara_audio::Mp3Tags { title, recorded }, progress, cancel)?;
+        log::info!("{}: clean copy {:?}", dst.display(), stats);
+        Ok(())
     }
 
     fn set_title_tag(&self, path: &Path, title: &str) -> Result<()> {
@@ -105,5 +122,23 @@ impl Steps for RealSteps {
 
     fn render_pdf(&self, markdown: &str, meta: &NoteMeta, style: &NoteStyle) -> Result<Vec<u8>> {
         notkara_notes::render_pdf(markdown, meta, style)
+    }
+
+    fn decode_clean(&self, path: &Path, progress: Progress, cancel: &Cancel) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+        let p = notkara_audio::load_prepared(path, &notkara_audio::CleanOptions::from_switch(true), progress, cancel)?;
+        log::info!("{}: sound cleanup {:?}", path.display(), p.stats);
+        Ok((p.whisper, p.diarize))
+    }
+
+    fn diarizer_cached(&self) -> bool {
+        notkara_diarize::cached_model().is_some()
+    }
+
+    fn ensure_diarizer(&self, progress: Progress, cancel: &Cancel) -> Result<()> {
+        notkara_diarize::ensure_model(progress, cancel).map(|_| ())
+    }
+
+    fn diarize(&self, samples_16k: &[f32], progress: Progress, cancel: &Cancel) -> Result<Vec<SpeakerTurn>> {
+        notkara_diarize::diarize(samples_16k, progress, cancel)
     }
 }

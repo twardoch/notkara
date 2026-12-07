@@ -3,16 +3,17 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.95"
+rust-version = "1.96"
 repository = "https://github.com/twardoch/notkara"
 
 [workspace.dependencies]
 notkara-core = { path = "crates/core" }
 notkara-audio = { path = "crates/audio" }
 notkara-asr = { path = "crates/asr" }
+notkara-diarize = { path = "crates/diarize" }
 notkara-llm = { path = "crates/llm" }
 notkara-notes = { path = "crates/notes" }
 notkara-engine = { path = "crates/engine" }
@@ -35,6 +36,11 @@ crossbeam-channel = "0.5"
 [profile.dev.package."*"]
 # Model inference and audio codecs are unusably slow unoptimized.
 opt-level = 3
+
+[profile.dev.package.tract-core]
+# tract 0.21.4's debug-only graph check rejects the DeepFilterNet3 model ("duplicate name
+# /convt3/Conv.bias") although it runs fine; release builds never run that check.
+debug-assertions = false
 
 [profile.release]
 lto = "thin"

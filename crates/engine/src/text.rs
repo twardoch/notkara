@@ -30,6 +30,11 @@ pub(crate) fn transcript_markdown(heading: &str, transcript: &str) -> String {
     out
 }
 
+/// `Mówca 2` (pl) or `Speaker 2` (any other language): the label of a diarized speaker.
+pub(crate) fn speaker_label(language: &str, n: u32) -> String {
+    if language.eq_ignore_ascii_case("pl") { format!("Mówca {n}") } else { format!("Speaker {n}") }
+}
+
 fn escape_line_start(line: &str) -> String {
     let first = line.chars().next().unwrap_or(' ');
     if matches!(first, '#' | '>' | '-' | '+' | '*' | '=' | '|' | '`' | '~') {
@@ -57,6 +62,12 @@ mod tests {
         assert_eq!(format_recorded_at(at(), "pl"), "7 grudnia 2026, 11:46");
         assert_eq!(format_recorded_at(at(), "en"), "December 7, 2026, 11:46");
         assert_eq!(format_recorded_at(at(), "de"), "December 7, 2026, 11:46");
+    }
+
+    #[test]
+    fn speakers() {
+        assert_eq!(speaker_label("pl", 2), "Mówca 2");
+        assert_eq!(speaker_label("en", 1), "Speaker 1");
     }
 
     #[test]

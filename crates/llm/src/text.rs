@@ -1,4 +1,4 @@
-//! Backend-independent text work: prompts, chunking, output and title cleanup, assembly.
+//! Backend-independent text work: prompts, output, heading and title cleanup, assembly.
 
 /// English name of a language for the prompt, from an ISO 639-1 code (`None` if unknown).
 pub fn language_name(code: &str) -> Option<&'static str> {
@@ -35,141 +35,135 @@ pub fn language_name(code: &str) -> Option<&'static str> {
     })
 }
 
-/// "Write in Polish, the language of the transcript" or a generic variant.
-fn language_rule(language: &str) -> String {
-    match language_name(language) {
-        Some(name) => format!(
-            "Write in {name}, the language of the transcript. Do not translate. If the speakers switch languages, keep each part in the language it was spoken in."
-        ),
-        None => "Write in the same language as the transcript. Do not translate.".to_string(),
-    }
+/// The language name used in the prompts: "Polish", "English", … or a generic phrase.
+fn prompt_language(language: &str) -> String {
+    language_name(language).map_or_else(|| "the language of the transcript".to_string(), str::to_string)
 }
 
-/// System instructions for turning a transcript (or part of one) into Markdown notes.
-pub fn notes_instructions(language: &str) -> String {
+fn is_polish(language: &str) -> bool {
+    language.trim().to_ascii_lowercase().starts_with("pl")
+}
+
+const EXAMPLE_IN_PL: &str = "no więc eee jutro jutro jedziemy do do Krakowa na tą konferencje. a o której wyjeżdżamy? znaczy wyjeżdżamy o ósmej bo yyy Marek mówił że pociąg jest o, pociąg jest o dziewiątej piętnaście. a co z hotelem? hotel jest już eee zarezerwowany na dwie noce. dobra a druga sprawa to budżet. mamy mamy dwadzieścia tysięcy na ten kwartał. ja bym, znaczy my byśmy chcieli kupić dwa laptopy.";
+
+const EXAMPLE_OUT_PL: &str = "## Wyjazd do Krakowa
+
+No więc jutro jedziemy do Krakowa na tą konferencję.
+
+A o której wyjeżdżamy?
+
+Znaczy, wyjeżdżamy o ósmej, bo Marek mówił, że pociąg jest o dziewiątej piętnaście.
+
+A co z hotelem?
+
+Hotel jest już zarezerwowany na dwie noce.
+
+## Budżet
+
+Dobra, a druga sprawa to budżet. Mamy dwadzieścia tysięcy na ten kwartał. My byśmy chcieli kupić dwa laptopy.";
+
+const EXAMPLE_IN_EN: &str = "so um tomorrow tomorrow we're driving to to Boston for the the conference. when do we leave? I mean we leave at eight because uh Mark said the train is at, the train is at nine fifteen. what about the hotel? the hotel is uh booked for two nights. okay the second thing is the budget. we have we have twenty thousand for this quarter. I would, I mean we would like to buy two laptops.";
+
+const EXAMPLE_OUT_EN: &str = "## Trip to Boston
+
+So tomorrow we're driving to Boston for the conference.
+
+When do we leave?
+
+I mean, we leave at eight, because Mark said the train is at nine fifteen.
+
+What about the hotel?
+
+The hotel is booked for two nights.
+
+## Budget
+
+Okay, the second thing is the budget. We have twenty thousand for this quarter. We would like to buy two laptops.";
+
+/// System instructions for the clean-verbatim pass. The speaker-label rule is included only
+/// when the text has labels (otherwise some models invent them).
+pub fn cleanup_instructions(language: &str, labels: bool) -> String {
+    let l = prompt_language(language);
+    let (example_in, example_out, label) = if is_polish(language) {
+        (EXAMPLE_IN_PL, EXAMPLE_OUT_PL, "**Mówca 1:**")
+    } else {
+        (EXAMPLE_IN_EN, EXAMPLE_OUT_EN, "**Speaker 1:**")
+    };
+    let label_rule = if labels {
+        format!(
+            "- Keep speaker labels such as {label} exactly as they are, each at the start of its own paragraph. Never add a label that is not in the input.\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "You are a careful editor. You turn a raw speech transcript into clean, well-structured Markdown notes.\n\
-         Rules:\n\
-         - {}\n\
-         - Keep every fact, name, number, date, decision and action item. Do not invent anything (no dates, months, names or details that were not said) and do not add your own comments.\n\
-         - Remove filler words, false starts and repetitions. Fix obvious speech-recognition errors only when you are certain.\n\
-         - Structure: `##` headings for the topics, short paragraphs, bullet lists for lists of items, decisions and action items.\n\
-         - Output only the Markdown notes: no title line, no preamble, no closing remarks, no code fences.",
-        language_rule(language)
+        "You are a transcript editor. You get a raw speech-recognition transcript and return the SAME transcript, cleaned up (\"clean verbatim\"). This is NOT a summary: the output has about as many words as the input.
+
+Do:
+- Keep every sentence and every statement, in the original order and in the speaker's own words.
+- Fix punctuation, capitalization and obvious spelling errors.
+- Delete only filler sounds (like eee, yyy, um, uh), stutters, words repeated by accident, and false starts the speaker abandons and says again.
+- Fix a misrecognized word only when the right word is obvious. Keep names and numbers exactly as written.
+- Split the text into short paragraphs of 1-4 sentences. In a conversation, start a new paragraph at every change of speaker: a question and its answer are separate paragraphs.
+- Add a `## ` heading of 2-5 words, in {l}, only where the topic clearly changes (about one heading per 150-300 words). Never repeat a heading.
+{label_rule}
+Do not:
+- Do not summarize, shorten, paraphrase, explain or comment. Do not add anything that was not said.
+- Do not turn speech into bullet points.
+- Do not translate: write in {l}.
+
+Example input:
+{example_in}
+
+Example output:
+{example_out}
+
+Output only the cleaned transcript in Markdown, nothing else. Every sentence of the input MUST appear in the output."
     )
 }
 
-/// The user message carrying one chunk of the transcript.
-pub fn notes_prompt(chunk: &str, part: usize, parts: usize) -> String {
-    if parts <= 1 {
-        format!("Turn this transcript into Markdown notes.\n\nTranscript:\n\n{chunk}")
-    } else {
-        format!(
-            "This is part {part} of {parts} of a longer transcript. Turn this part into Markdown notes; \
-             another part continues {where_}, so do not add an introduction or a summary of the whole.\n\n\
-             Transcript, part {part} of {parts}:\n\n{chunk}",
-            where_ = if part < parts { "after it" } else { "before it" }
-        )
-    }
+/// The user message for one chunk. `last_heading` is the current section heading from earlier
+/// chunks (never their text: models echo it).
+pub fn cleanup_prompt(chunk: &str, last_heading: Option<&str>) -> String {
+    let hint = match last_heading {
+        Some(h) => format!(
+            "This is the next part of a longer transcript. The current section heading is \"{h}\": add a heading at the start only if this part begins a new topic.\n\n"
+        ),
+        None => String::new(),
+    };
+    format!("{hint}Clean up this transcript:\n\"\"\"\n{chunk}\n\"\"\"")
 }
+
+/// Appended to the user message for the guard's greedy retry.
+pub const RETRY_REMINDER: &str = "\n\nRemember: keep every sentence; do not summarize, do not add anything.";
 
 /// System instructions for the title call.
 pub fn title_instructions(language: &str) -> String {
-    let lang = language_name(language).map_or_else(|| "the language of the notes".to_string(), |n| n.to_string());
     format!(
-        "You write very short titles. Reply with the title only: at most 4 words, in {lang}, \
-         no quotes, no Markdown, no punctuation at the end."
+        "You write very short titles. Reply with the title only: at most 4 words, in {}, naming the main topic. No quotes, no Markdown, no punctuation at the end.",
+        prompt_language(language)
     )
 }
 
 /// The user message for the title call.
-pub fn title_prompt(notes_excerpt: &str) -> String {
-    format!("Write a title of at most 4 words for these notes:\n\n{notes_excerpt}\n\nTitle:")
+pub fn title_prompt(excerpt: &str) -> String {
+    format!("Write a title of at most 4 words for this transcript:\n\"\"\"\n{excerpt}\n\"\"\"\n\nTitle:")
 }
 
-/// Splits `text` into chunks of at most `max` units as measured by `measure`, on paragraph
-/// boundaries where possible, then on sentence and finally on word boundaries. Paragraphs within
-/// a chunk are separated by a blank line.
-pub fn chunk_text(text: &str, max: usize, measure: &dyn Fn(&str) -> usize) -> Vec<String> {
-    let max = max.max(1);
-    let mut pieces: Vec<String> = Vec::new();
-    for para in paragraphs(text) {
-        if measure(&para) <= max {
-            pieces.push(para);
-            continue;
-        }
-        // Too long: pack its sentences (and over-long sentences' words) into pieces.
-        let mut units: Vec<String> = Vec::new();
-        for sentence in sentences(&para) {
-            if measure(&sentence) <= max {
-                units.push(sentence);
-            } else {
-                units.extend(pack(sentence.split_whitespace().map(str::to_string), max, " ", measure));
-            }
-        }
-        pieces.extend(pack(units.into_iter(), max, " ", measure));
+/// The text of a Markdown heading line (`## Budżet` → `Budżet`), or `None`.
+pub fn heading_text(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let hashes = t.chars().take_while(|&c| c == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
     }
-    pack(pieces.into_iter(), max, "\n\n", measure)
+    let rest = &t[hashes..];
+    (rest.starts_with(' ') && !rest.trim().is_empty()).then(|| rest.trim().trim_end_matches('#').trim())
 }
 
-/// Greedily joins `units` with `sep` while the result stays within `max`.
-fn pack(units: impl Iterator<Item = String>, max: usize, sep: &str, measure: &dyn Fn(&str) -> usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for u in units {
-        if cur.is_empty() {
-            cur = u;
-            continue;
-        }
-        let candidate = format!("{cur}{sep}{u}");
-        if measure(&candidate) <= max {
-            cur = candidate;
-        } else {
-            out.push(std::mem::replace(&mut cur, u));
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-/// Paragraphs: blocks separated by blank lines, inner line breaks folded to spaces.
-fn paragraphs(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            if !cur.is_empty() {
-                out.push(cur.join(" "));
-                cur.clear();
-            }
-        } else {
-            cur.push(line.trim());
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur.join(" "));
-    }
-    out
-}
-
-/// Sentences: split after `.`, `!`, `?` or `…` followed by whitespace.
-fn sentences(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        cur.push(c);
-        if matches!(c, '.' | '!' | '?' | '…') && chars.peek().is_some_and(|n| n.is_whitespace()) {
-            out.push(cur.trim().to_string());
-            cur.clear();
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
-    }
-    out
+/// The last heading in `text`, if any.
+pub fn last_heading(text: &str) -> Option<String> {
+    text.lines().rev().find_map(heading_text).map(str::to_string)
 }
 
 /// Removes reasoning blocks (`<think>…</think>`), including a dangling closing tag (template
@@ -191,17 +185,24 @@ pub fn strip_think(s: &str) -> String {
     s
 }
 
-/// Cleans one model answer into a Markdown body: no reasoning, no wrapping code fence, no
-/// level-1 headings (demoted to `##`; the document title is added by [`assemble`]), no runs of
-/// blank lines, no trailing spaces.
-pub fn clean_output(raw: &str) -> String {
+/// Cleans one cleanup answer: no reasoning, no wrapping code fence or `"""`, no level-1
+/// headings (demoted to `##`), no leading heading that only repeats `context_heading`, no runs
+/// of blank lines, no trailing spaces.
+pub fn clean_output(raw: &str, context_heading: Option<&str>) -> String {
     let s = strip_think(raw);
     let s = strip_fence(s.trim());
+    let s = strip_quotes(&s);
     let mut out: Vec<String> = Vec::new();
     for line in s.lines() {
         let line = line.trim_end();
         let line = if let Some(rest) = line.strip_prefix("# ") { format!("## {}", rest.trim()) } else { line.to_string() };
         if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
+            continue;
+        }
+        if out.is_empty()
+            && let (Some(h), Some(ctx)) = (heading_text(&line), context_heading)
+            && normalized(h) == normalized(ctx)
+        {
             continue;
         }
         out.push(line);
@@ -210,6 +211,77 @@ pub fn clean_output(raw: &str) -> String {
         out.pop();
     }
     out.join("\n")
+}
+
+/// Removes the `"""` delimiters (or plain `"` wrapping the whole text) a model may echo.
+fn strip_quotes(s: &str) -> String {
+    let mut t = s.trim();
+    loop {
+        let before = t;
+        if let Some(r) = t.strip_prefix("\"\"\"") {
+            t = r.trim_start();
+        }
+        if let Some(r) = t.strip_suffix("\"\"\"") {
+            t = r.trim_end();
+        }
+        if t == before {
+            break;
+        }
+    }
+    // A single `"` around everything, or an unbalanced one at either end.
+    let quotes = t.matches('"').count();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') && !t[1..t.len() - 1].contains('"') {
+        t = &t[1..t.len() - 1];
+    } else if quotes % 2 == 1 {
+        if let Some(r) = t.strip_prefix('"') {
+            t = r;
+        } else if let Some(r) = t.strip_suffix('"') {
+            t = r;
+        }
+    }
+    t.trim().to_string()
+}
+
+/// Heading rules over the joined body: every heading becomes `## `; a heading is dropped when it
+/// repeats the previous one, has more than 6 words, follows the previous heading by fewer than
+/// 60 words, or has no text after it.
+pub fn tidy_headings(body: &str) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_heading: Option<String> = None;
+    let mut words_since: Option<usize> = None; // None: no heading yet
+    for (i, line) in lines.iter().enumerate() {
+        let Some(h) = heading_text(line) else {
+            if let Some(w) = words_since.as_mut() {
+                *w += line.split_whitespace().count();
+            }
+            out.push(line.trim_end().to_string());
+            continue;
+        };
+        let repeated = prev_heading.as_deref().is_some_and(|p| normalized(p) == normalized(h));
+        let too_long = h.split_whitespace().count() > 6;
+        let too_close = words_since.is_some_and(|w| w < 60);
+        let nothing_after = lines[i + 1..].iter().all(|l| l.trim().is_empty() || heading_text(l).is_some());
+        if repeated || too_long || too_close || nothing_after {
+            log::debug!("dropping heading {h:?}");
+            continue;
+        }
+        out.push(format!("## {h}"));
+        prev_heading = Some(h.to_string());
+        words_since = Some(0);
+    }
+    // Collapse blank-line runs left by dropped headings.
+    let mut tidy: Vec<String> = Vec::new();
+    for line in out {
+        if line.is_empty() && tidy.last().is_none_or(|l| l.is_empty()) {
+            continue;
+        }
+        tidy.push(line);
+    }
+    while tidy.last().is_some_and(|l| l.is_empty()) {
+        tidy.pop();
+    }
+    tidy.join("\n")
 }
 
 /// Removes a code fence wrapping the whole text (```` ```markdown … ``` ````); also a lone
@@ -298,32 +370,6 @@ pub fn excerpt(notes: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
-    fn words(s: &str) -> usize {
-        s.split_whitespace().count()
-    }
-
-    #[test]
-    fn chunking_keeps_paragraphs_together() {
-        let text = "one two three\n\nfour five\nsix\n\nseven eight nine ten";
-        let chunks = chunk_text(text, 6, &words);
-        assert_eq!(chunks, vec!["one two three\n\nfour five six", "seven eight nine ten"]);
-    }
-
-    #[test]
-    fn chunking_splits_long_paragraphs_by_sentence_then_word() {
-        let text = "Ala ma kota. Kot ma Alę! A b c d e f g h i j k l.";
-        let chunks = chunk_text(text, 5, &words);
-        assert!(chunks.iter().all(|c| words(c) <= 5), "{chunks:?}");
-        assert_eq!(chunks[0], "Ala ma kota.");
-        assert_eq!(chunks.join(" ").split_whitespace().count(), words(text));
-    }
-
-    #[test]
-    fn chunking_small_text_is_one_chunk() {
-        assert_eq!(chunk_text("a\n\nb", 100, &words), vec!["a\n\nb"]);
-        assert!(chunk_text("  \n\n ", 100, &words).is_empty());
-    }
-
     #[test]
     fn think_tags_are_removed() {
         assert_eq!(strip_think("<think>\nhmm\n</think>\n\nAnswer"), "\n\nAnswer");
@@ -333,10 +379,69 @@ mod tests {
 
     #[test]
     fn output_cleanup() {
-        let raw = "<think></think>\n```markdown\n# Spotkanie\n\n\n## Ustalenia  \n- jeden\n```\n";
-        assert_eq!(clean_output(raw), "## Spotkanie\n\n## Ustalenia\n- jeden");
-        assert_eq!(clean_output("```\ntext"), "text");
-        assert_eq!(clean_output("plain\n\n\n\npara"), "plain\n\npara");
+        let raw = "<think></think>\n```markdown\n# Spotkanie\n\n\n## Ustalenia  \nTekst.\n```\n";
+        assert_eq!(clean_output(raw, None), "## Spotkanie\n\n## Ustalenia\nTekst.");
+        assert_eq!(clean_output("```\ntext", None), "text");
+        assert_eq!(clean_output("plain\n\n\n\npara", None), "plain\n\npara");
+        // Echoed delimiters.
+        assert_eq!(clean_output("\"\"\"\nTak, to prawda.\n\"\"\"", None), "Tak, to prawda.");
+        assert_eq!(clean_output("Tak, to prawda.\n\"\"\"", None), "Tak, to prawda.");
+        assert_eq!(clean_output("\"Tak, to prawda.\"", None), "Tak, to prawda.");
+        assert_eq!(clean_output("Powiedział \"tak\" i wyszedł.", None), "Powiedział \"tak\" i wyszedł.");
+        // A leading heading that repeats the context hint goes.
+        assert_eq!(clean_output("## Budżet\n\nDalej.", Some("Budżet")), "Dalej.");
+        assert_eq!(clean_output("## Inny temat\n\nDalej.", Some("Budżet")), "## Inny temat\n\nDalej.");
+    }
+
+    #[test]
+    fn cleanup_prompts() {
+        let pl = cleanup_instructions("pl", false);
+        assert!(pl.contains("in Polish, only where the topic clearly changes"));
+        assert!(pl.contains("Do not translate: write in Polish."));
+        assert!(pl.contains("## Wyjazd do Krakowa"));
+        assert!(!pl.contains("speaker labels"));
+        assert!(pl.contains("Never repeat a heading.\n\nDo not:"));
+        let pl = cleanup_instructions("pl", true);
+        assert!(pl.contains("- Keep speaker labels such as **Mówca 1:** exactly as they are"));
+        assert!(pl.contains("not in the input.\n\nDo not:"));
+        let en = cleanup_instructions("en", true);
+        assert!(en.contains("**Speaker 1:**") && en.contains("## Trip to Boston") && en.contains("write in English."));
+        let xx = cleanup_instructions("xx", false);
+        assert!(xx.contains("write in the language of the transcript.") && xx.contains("Boston"));
+
+        assert_eq!(cleanup_prompt("tekst", None), "Clean up this transcript:\n\"\"\"\ntekst\n\"\"\"");
+        let p = cleanup_prompt("tekst", Some("Budżet"));
+        assert!(p.starts_with("This is the next part of a longer transcript. The current section heading is \"Budżet\""));
+        assert!(p.ends_with("Clean up this transcript:\n\"\"\"\ntekst\n\"\"\""));
+        assert!(title_instructions("pl").contains("in Polish, naming the main topic"));
+        assert!(title_prompt("x").ends_with("\"\"\"\nx\n\"\"\"\n\nTitle:"));
+    }
+
+    #[test]
+    fn headings_are_tidied() {
+        let words = |n: usize| (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let body = format!(
+            "### Początek\n\n{}\n\n## Początek\n\n{}\n\n## Bardzo długi nagłówek który ma za dużo słów\n\n{}\n\n## Drugi temat\n\n{}\n\n# Za blisko\n\n{}\n\n## Pusty",
+            words(70),
+            words(10),
+            words(70),
+            words(20),
+            words(5)
+        );
+        let tidy = tidy_headings(&body);
+        let heads: Vec<&str> = tidy.lines().filter(|l| l.starts_with('#')).collect();
+        assert_eq!(heads, vec!["## Początek", "## Drugi temat"], "{tidy}");
+        assert!(!tidy.contains("\n\n\n"));
+        assert_eq!(tidy.split_whitespace().filter(|w| w.starts_with('w')).count(), 175);
+    }
+
+    #[test]
+    fn heading_helpers() {
+        assert_eq!(heading_text("## Budżet ##"), Some("Budżet"));
+        assert_eq!(heading_text("#hashtag"), None);
+        assert_eq!(heading_text("**Mówca 1:** tak"), None);
+        assert_eq!(last_heading("## A\n\nx\n\n## B\n\ny").as_deref(), Some("B"));
+        assert_eq!(last_heading("x"), None);
     }
 
     #[test]
@@ -346,6 +451,8 @@ mod tests {
         assert_eq!(clean_title("<think>x</think>\n# Quarterly planning!\nMore").as_deref(), Some("Quarterly planning"));
         assert_eq!(clean_title("„Spotkanie zespołu” — notatki").as_deref(), Some("Spotkanie zespołu notatki"));
         assert_eq!(clean_title("  \n...\n"), None);
+        // An unclosed reasoning block (LFM3) counts as no answer.
+        assert_eq!(clean_title("<think>\nThe user wants a title"), None);
     }
 
     #[test]
@@ -371,6 +478,5 @@ mod tests {
         assert_eq!(language_name("pl"), Some("Polish"));
         assert_eq!(language_name("en-US"), Some("English"));
         assert_eq!(language_name(""), None);
-        assert!(notes_instructions("pl").contains("Polish"));
     }
 }

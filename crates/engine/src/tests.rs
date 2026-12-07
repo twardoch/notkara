@@ -2,7 +2,7 @@
 //! `FakeSteps` stands in for the codecs and models so naming, the ToC, renaming by title,
 //! sharing, Redo, Cancel and "already processed" are tested deterministically.
 
-use crate::steps::{RealSteps, Steps};
+use crate::steps::{RealSteps, SpeakerTurn, Steps};
 use crate::{Command, Engine, Event, Stage};
 use anyhow::{Result, bail};
 use chrono::{NaiveDate, NaiveDateTime};
@@ -26,6 +26,10 @@ struct FakeSteps {
     cancel_in: Mutex<Option<&'static str>>,
     title: Mutex<String>,
     calls: Mutex<Vec<String>>,
+    /// Diarization result.
+    speakers: Mutex<Vec<SpeakerTurn>>,
+    /// `copy_original` writes a copy whose last byte differs.
+    corrupt_copy: Mutex<bool>,
 }
 
 impl FakeSteps {
@@ -81,11 +85,18 @@ impl Steps for FakeSteps {
     fn copy_original(&self, src: &Path, dst: &Path, progress: Progress, cancel: &Cancel) -> Result<()> {
         self.step("copy", progress, cancel)?;
         std::fs::copy(src, dst)?;
+        if *self.corrupt_copy.lock().unwrap() {
+            let mut bytes = std::fs::read(dst)?;
+            if let Some(b) = bytes.last_mut() {
+                *b ^= 0xff;
+            }
+            std::fs::write(dst, bytes)?;
+        }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn convert_to_mp3(&self, _src: &Path, dst: &Path, _q: Mp3Quality, _title: Option<&str>, _rec: Option<NaiveDateTime>, progress: Progress, cancel: &Cancel) -> Result<()> {
+    fn export_clean_mp3(&self, _src: &Path, dst: &Path, _q: Mp3Quality, _title: Option<&str>, _rec: Option<NaiveDateTime>, progress: Progress, cancel: &Cancel) -> Result<()> {
         self.step("mp3", progress, cancel)?;
         std::fs::write(dst, b"ID3fake")?;
         Ok(())
@@ -113,7 +124,7 @@ impl Steps for FakeSteps {
 
     fn transcribe(&self, _m: &Path, _s: &[f32], _o: &TranscribeOptions, progress: Progress, cancel: &Cancel) -> Result<Transcript> {
         self.step("transcribe", progress, cancel)?;
-        let seg = |a, b, t: &str| Segment { start_secs: a, end_secs: b, text: t.into() };
+        let seg = |a, b, t: &str| Segment::new(a, b, t);
         Ok(Transcript { language: "pl".into(), segments: vec![seg(0.0, 1.0, "Dzień dobry."), seg(1.0, 2.0, "To jest test.")] })
     }
 
@@ -143,6 +154,25 @@ impl Steps for FakeSteps {
     fn render_pdf(&self, markdown: &str, meta: &NoteMeta, _style: &NoteStyle) -> Result<Vec<u8>> {
         self.step("pdf", &mut |_| {}, &Arc::new(Default::default()))?;
         Ok(format!("%PDF-fake\n{}\n{markdown}", meta.title).into_bytes())
+    }
+
+    fn decode_clean(&self, path: &Path, progress: Progress, cancel: &Cancel) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+        assert!(path.is_file(), "decoding a missing file {}", path.display());
+        self.step("clean", progress, cancel)?;
+        Ok((vec![0.0; 16_000], None))
+    }
+
+    fn diarizer_cached(&self) -> bool {
+        false
+    }
+
+    fn ensure_diarizer(&self, progress: Progress, cancel: &Cancel) -> Result<()> {
+        self.step("diarizer", progress, cancel)
+    }
+
+    fn diarize(&self, _samples_16k: &[f32], progress: Progress, cancel: &Cancel) -> Result<Vec<SpeakerTurn>> {
+        self.step("diarize", progress, cancel)?;
+        Ok(self.speakers.lock().unwrap().clone())
     }
 }
 
@@ -175,6 +205,7 @@ fn setup(files: &[&str]) -> Setup {
         write_wav(&vol.join(f), 2);
     }
     let mut config = Config { data_dir: Some(data.clone()), ..Default::default() };
+    config.audio.format = AudioFormat::Original; // tests opt into Clean explicitly
     config.recorders.push(RecorderConfig { volume_name: "INSTAMIC".into(), enabled: true });
     config.pdf.share = true;
     config.pdf.share_dir = Some(share.clone());
@@ -270,7 +301,7 @@ fn full_pipeline_renames_by_title_and_shares() {
 
     // Progress: every stage seen, fractions within bounds.
     let stages: HashSet<Stage> = ev.iter().filter_map(|e| if let Event::Progress { stage, .. } = e { Some(*stage) } else { None }).collect();
-    for st in [Stage::Copying, Stage::DownloadingAsrModel, Stage::Decoding, Stage::Transcribing, Stage::Prettifying, Stage::Typesetting, Stage::Sharing] {
+    for st in [Stage::Copying, Stage::DownloadingAsrModel, Stage::Cleaning, Stage::Transcribing, Stage::Prettifying, Stage::Typesetting, Stage::Sharing] {
         assert!(stages.contains(&st), "no progress for {st:?}");
     }
     // Pending after the job.
@@ -311,7 +342,7 @@ fn transcript_without_audio_reads_the_source_and_pdf_uses_a_date_heading() {
 #[test]
 fn mp3_and_failures_skip_dependent_steps_then_redo_fixes_them() {
     let s = setup(&["BLIK_003.wav"]);
-    s.config.write().unwrap().audio.format = AudioFormat::Mp3;
+    s.config.write().unwrap().audio.format = AudioFormat::Clean;
     let fake = FakeSteps::new();
     fake.fail.lock().unwrap().insert("prettify");
     let (engine, events, _) = start(&s, &fake);
@@ -378,7 +409,7 @@ fn redo_runs_newly_enabled_steps() {
 fn cancel_finishes_the_current_step_and_leaves_the_rest_pending() {
     let s = setup(&["BLIK_003.wav", "BLIK_004.wav"]);
     let fake = FakeSteps::new();
-    *fake.cancel_in.lock().unwrap() = Some("decode");
+    *fake.cancel_in.lock().unwrap() = Some("clean"); // decode + cleanup (cleanup is on by default)
     let (engine, events, _) = start(&s, &fake);
     engine.send(Command::Process(s.volume.clone()));
     let ev = until_finished(&events);
@@ -457,4 +488,402 @@ fn real_pipeline_on_a_generated_wav() {
     eprintln!("{e:#?}");
     assert_eq!(e.audio, StepStatus::Done);
     assert_eq!(e.transcript, StepStatus::Done);
+}
+
+fn stages(events: &[Event]) -> HashSet<Stage> {
+    events.iter().filter_map(|e| if let Event::Progress { stage, .. } = e { Some(*stage) } else { None }).collect()
+}
+
+fn statuses(e: &Entry) -> (StepStatus, StepStatus, StepStatus, StepStatus, StepStatus) {
+    (e.audio, e.transcript, e.prettify, e.pdf, e.share)
+}
+
+#[test]
+fn clean_audio_and_speakers_label_the_transcript() {
+    let s = setup(&["BLIK_003.wav"]);
+    s.config.write().unwrap().transcript.prettify = false;
+    let fake = FakeSteps::new();
+    *fake.speakers.lock().unwrap() = vec![SpeakerTurn { start: 0.0, end: 1.0, speaker: 3 }, SpeakerTurn { start: 1.0, end: 2.0, speaker: 0 }];
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let ev = until_finished(&events);
+    assert_eq!(finished(&ev), (1, 0, false));
+    let st = stages(&ev);
+    for stage in [Stage::Cleaning, Stage::DownloadingDiarizer, Stage::Diarizing] {
+        assert!(st.contains(&stage), "no progress for {stage:?}");
+    }
+    let e = entries(&ev).pop().unwrap();
+    let txt = std::fs::read_to_string(s.data.join(e.files.transcript.unwrap())).unwrap();
+    assert_eq!(txt, "Mówca 1: Dzień dobry.\n\nMówca 2: To jest test.\n");
+
+    // Both off: neither hook runs.
+    {
+        let mut c = s.config.write().unwrap();
+        c.transcript.clean_audio = false;
+        c.transcript.speakers = false;
+    }
+    write_wav(&s.volume.path.join("BLIK_004.wav"), 2);
+    engine.send(Command::Process(s.volume.clone()));
+    let ev = until_finished(&events);
+    assert_eq!(finished(&ev), (1, 0, false));
+    assert_eq!((fake.calls("clean"), fake.calls("diarize")), (1, 1));
+    let e = entries(&ev).pop().unwrap();
+    let txt = std::fs::read_to_string(s.data.join(e.files.transcript.unwrap())).unwrap();
+    assert!(txt.starts_with("Dzień dobry."), "{txt}");
+}
+
+#[test]
+fn make_notes_runs_transcript_prettify_and_pdf_even_when_off() {
+    let s = setup(&["BLIK_003.wav"]);
+    {
+        let mut c = s.config.write().unwrap();
+        c.transcript.enabled = false;
+        c.pdf.enabled = false;
+    }
+    let fake = FakeSteps::new();
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let e = entries(&until_finished(&events)).remove(0);
+    assert_eq!(statuses(&e), (StepStatus::Done, StepStatus::Off, StepStatus::Off, StepStatus::Off, StepStatus::Off));
+    assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Pending { .. }));
+
+    // The recorder is gone: the transcript comes from the imported copy.
+    fake.volumes.lock().unwrap().clear();
+    engine.send(Command::MakeNotes { entry_id: e.id.clone() });
+    let ev = until_finished(&events);
+    assert!(matches!(&ev[0], Event::JobStarted { total: 1, .. }), "{:?}", ev[0]);
+    assert_eq!(finished(&ev), (1, 0, false));
+    let e = entries(&ev).pop().unwrap();
+    // Share is on in the settings (setup), so the new PDF is shared too.
+    assert_eq!(statuses(&e), (StepStatus::Done, StepStatus::Done, StepStatus::Done, StepStatus::Done, StepStatus::Done));
+    assert_eq!(e.title.as_deref(), Some("Spotkanie zespołu"));
+    assert!(s.data.join(e.files.pdf.as_ref().unwrap()).is_file());
+    assert_eq!(names(&s.share).len(), 1);
+    assert_eq!(fake.calls("copy"), 1);
+
+    // Again: transcript and notes exist, only the PDF is re-made (not shared twice).
+    engine.send(Command::MakeNotes { entry_id: e.id.clone() });
+    let ev = until_finished(&events);
+    assert_eq!(finished(&ev), (1, 0, false));
+    assert_eq!((fake.calls("transcribe"), fake.calls("prettify"), fake.calls("pdf")), (1, 1, 2));
+    assert_eq!(names(&s.share).len(), 1);
+
+    engine.send(Command::MakeNotes { entry_id: "nope".into() });
+    let ev = until_finished(&events);
+    assert!(matches!(&ev[0], Event::Error(m) if m.contains("nope")), "{ev:?}");
+}
+
+fn removal_setup(files: &[&str]) -> (Setup, Arc<FakeSteps>) {
+    let s = setup(files);
+    s.config.write().unwrap().audio.remove_from_recorder = true;
+    (s, FakeSteps::new())
+}
+
+#[test]
+fn removes_from_recorder_after_everything_succeeded() {
+    let (s, fake) = removal_setup(&["BLIK_003.wav"]);
+    std::fs::write(s.volume.path.join("BLIK_003.hprj"), b"sidecar").unwrap();
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let ev = until_finished(&events);
+    assert_eq!(finished(&ev), (1, 0, false));
+    let e = entries(&ev).pop().unwrap();
+    assert!(e.removed_from_recorder_at.is_some());
+    assert!(e.errors.is_empty(), "{:?}", e.errors);
+    assert!(stages(&ev).contains(&Stage::Removing));
+    // The sidecar stays.
+    assert_eq!(names(&s.volume.path), vec!["BLIK_003.hprj"]);
+    assert!(s.data.join(e.files.audio.as_ref().unwrap()).is_file());
+    let toc = Toc::load(&s.data).unwrap();
+    assert!(toc.find(&e.id).unwrap().removed_from_recorder_at.is_some());
+    // Nothing is new afterwards.
+    assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Pending { count: 0, .. }));
+    engine.send(Command::Process(s.volume.clone()));
+    assert_eq!(finished(&until_finished(&events)), (0, 0, false));
+}
+
+#[test]
+fn removes_after_mp3_conversion_too() {
+    let (s, fake) = removal_setup(&["BLIK_003.wav"]);
+    s.config.write().unwrap().audio.format = AudioFormat::Clean;
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let e = entries(&until_finished(&events)).pop().unwrap();
+    assert!(e.removed_from_recorder_at.is_some());
+    assert!(names(&s.volume.path).is_empty());
+}
+
+#[test]
+fn keeps_the_recording_after_a_failure() {
+    let (s, fake) = removal_setup(&["BLIK_003.wav"]);
+    fake.fail.lock().unwrap().insert("pdf");
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let ev = until_finished(&events);
+    assert_eq!(finished(&ev), (0, 1, false));
+    assert!(entries(&ev).pop().unwrap().removed_from_recorder_at.is_none());
+    assert_eq!(names(&s.volume.path), vec!["BLIK_003.wav"]);
+
+    // Once Redo succeeds, it goes.
+    fake.fail.lock().unwrap().clear();
+    let id = entries(&ev).pop().unwrap().id;
+    engine.send(Command::Redo { entry_id: id });
+    let e = entries(&until_finished(&events)).pop().unwrap();
+    assert!(e.removed_from_recorder_at.is_some());
+    assert!(names(&s.volume.path).is_empty());
+}
+
+#[test]
+fn keeps_the_recording_after_a_cancel() {
+    let (s, fake) = removal_setup(&["BLIK_003.wav"]);
+    *fake.cancel_in.lock().unwrap() = Some("prettify");
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let ev = until_finished(&events);
+    assert!(finished(&ev).2, "cancelled");
+    assert!(entries(&ev).pop().unwrap().removed_from_recorder_at.is_none());
+    assert_eq!(names(&s.volume.path), vec!["BLIK_003.wav"]);
+}
+
+#[test]
+fn keeps_the_recording_when_audio_import_is_off() {
+    let (s, fake) = removal_setup(&["BLIK_003.wav"]);
+    s.config.write().unwrap().audio.enabled = false;
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let ev = until_finished(&events);
+    assert_eq!(finished(&ev), (1, 0, false));
+    assert!(entries(&ev).pop().unwrap().removed_from_recorder_at.is_none());
+    assert_eq!(names(&s.volume.path), vec!["BLIK_003.wav"]);
+}
+
+#[test]
+fn keeps_the_recording_when_the_copy_differs() {
+    let (s, fake) = removal_setup(&["BLIK_003.wav"]);
+    *fake.corrupt_copy.lock().unwrap() = true;
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let ev = until_finished(&events);
+    assert_eq!(finished(&ev), (1, 0, false), "a refused removal does not fail the entry");
+    let e = entries(&ev).pop().unwrap();
+    assert!(e.removed_from_recorder_at.is_none());
+    assert!(e.errors.iter().any(|m| m.starts_with("remove: ") && m.contains("differs")), "{:?}", e.errors);
+    assert_eq!(names(&s.volume.path), vec!["BLIK_003.wav"]);
+}
+
+#[test]
+fn keeps_files_that_are_not_on_a_recorder() {
+    let (s, fake) = removal_setup(&[]);
+    let outside = s.data.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    write_wav(&outside.join("BLIK_003.wav"), 2);
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::ProcessFile { path: outside.join("BLIK_003.wav"), volume_name: "INSTAMIC".into() });
+    let e = entries(&until_finished(&events)).pop().unwrap();
+    assert!(e.removed_from_recorder_at.is_none());
+    assert!(outside.join("BLIK_003.wav").is_file());
+}
+
+/// Events up to `Reconciled`, then (when something is re-created) up to `JobFinished`.
+fn until_reconciled(events: &Receiver<Event>) -> (Vec<Event>, usize, Vec<String>, usize) {
+    let mut out = Vec::new();
+    loop {
+        let e = events.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("no Reconciled; events so far: {out:#?}"));
+        if let Event::Reconciled { regenerate, pruned, adopted } = &e {
+            let r = (*regenerate, pruned.clone(), *adopted);
+            out.push(e);
+            if r.0 > 0 {
+                out.extend(until_finished(events));
+            }
+            return (out, r.0, r.1, r.2);
+        }
+        out.push(e);
+    }
+}
+
+fn processed(files: &[&str]) -> (Setup, Arc<FakeSteps>, Engine, Receiver<Event>, Entry) {
+    let s = setup(files);
+    let fake = FakeSteps::new();
+    let (engine, events, _) = start(&s, &fake);
+    engine.send(Command::Process(s.volume.clone()));
+    let e = entries(&until_finished(&events)).pop().unwrap();
+    let _ = events.recv_timeout(Duration::from_secs(5)); // Pending
+    (s, fake, engine, events, e)
+}
+
+#[test]
+fn reconcile_does_nothing_when_nothing_changed() {
+    let (_s, fake, engine, events, _e) = processed(&["BLIK_003.wav"]);
+    let calls = fake.calls.lock().unwrap().len();
+    engine.send(Command::Reconcile);
+    let (ev, regen, pruned, adopted) = until_reconciled(&events);
+    assert_eq!((regen, pruned.len(), adopted), (0, 0, 0));
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(fake.calls.lock().unwrap().len(), calls);
+}
+
+#[test]
+fn reconcile_recreates_only_the_missing_files_keeping_names() {
+    let (s, fake, engine, events, e) = processed(&["BLIK_003.wav"]);
+    let folder = s.data.join(&e.folder);
+    let before = names(&folder);
+    let md = folder.join(format!("{}.md", e.basename));
+    std::fs::write(&md, "# Edited by hand\n").unwrap();
+    let html = folder.join(format!("{}.html", e.basename));
+    std::fs::write(&html, "hand-made").unwrap();
+    std::fs::remove_file(folder.join(format!("{}.txt", e.basename))).unwrap();
+    std::fs::remove_file(folder.join(format!("{}.pdf", e.basename))).unwrap();
+    // The recorder is gone; the imported audio is enough.
+    fake.volumes.lock().unwrap().clear();
+    *fake.title.lock().unwrap() = "Zupełnie inny tytuł".into();
+
+    engine.send(Command::Reconcile);
+    let (ev, regen, pruned, adopted) = until_reconciled(&events);
+    assert_eq!((regen, pruned.len(), adopted), (1, 0, 0));
+    assert_eq!(finished(&ev), (1, 0, false));
+    let after = entries(&ev).pop().unwrap();
+    assert_eq!(after.basename, e.basename);
+    assert_eq!(after.title, e.title);
+    assert_eq!(statuses(&after), statuses(&e));
+    assert_eq!(names(&folder), before);
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# Edited by hand\n", "the .md is kept");
+    assert_eq!(std::fs::read_to_string(&html).unwrap(), "hand-made", "the .html is kept");
+    let pdf = std::fs::read_to_string(folder.join(format!("{}.pdf", e.basename))).unwrap();
+    assert!(pdf.contains("# Edited by hand"), "the PDF is made from the kept notes: {pdf}");
+    assert_eq!((fake.calls("transcribe"), fake.calls("prettify"), fake.calls("copy")), (2, 1, 1));
+    assert_eq!(names(&s.share).len(), 1, "not shared again");
+    let toc = Toc::load(&s.data).unwrap();
+    assert_eq!(toc.find(&e.id).unwrap(), &after);
+}
+
+#[test]
+fn reconcile_respects_disabled_steps_and_reimports_audio() {
+    let (s, fake, engine, events, e) = processed(&["BLIK_003.wav"]);
+    s.config.write().unwrap().pdf.enabled = false;
+    let folder = s.data.join(&e.folder);
+    std::fs::remove_file(folder.join(format!("{}.pdf", e.basename))).unwrap();
+    std::fs::remove_file(folder.join(format!("{}.wav", e.basename))).unwrap();
+    engine.send(Command::Reconcile);
+    let (ev, regen, _, _) = until_reconciled(&events);
+    assert_eq!(regen, 1);
+    let after = entries(&ev).pop().unwrap();
+    assert_eq!(after.pdf, StepStatus::Off);
+    assert_eq!(after.files.pdf, None);
+    assert_eq!(after.audio, StepStatus::Done);
+    assert!(folder.join(format!("{}.wav", e.basename)).is_file(), "re-imported from the recorder");
+    assert!(!folder.join(format!("{}.pdf", e.basename)).exists());
+    assert_eq!(fake.calls("copy"), 2);
+
+    // Audio import off and the audio deleted again: only forgotten.
+    s.config.write().unwrap().audio.enabled = false;
+    std::fs::remove_file(folder.join(format!("{}.wav", e.basename))).unwrap();
+    engine.send(Command::Reconcile);
+    let (ev, regen, _, _) = until_reconciled(&events);
+    assert_eq!(regen, 0);
+    let after = entries(&ev).pop().unwrap();
+    assert_eq!((after.audio, after.files.audio.as_deref()), (StepStatus::Off, None));
+    assert_eq!(fake.calls("copy"), 2);
+}
+
+#[test]
+fn reconcile_prunes_entries_with_nothing_left() {
+    let (s, fake, engine, events, e) = processed(&["BLIK_003.wav", "BLIK_004.wav"]);
+    let all = Toc::load(&s.data).unwrap().entries;
+    let other = all.iter().find(|x| x.id != e.id).unwrap().clone();
+    // `e`: every local file gone; `other`: only its PDF left.
+    for f in std::fs::read_dir(s.data.join(&e.folder)).unwrap().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{}.", e.basename)) || (name.starts_with(&format!("{}.", other.basename)) && !name.ends_with(".pdf")) {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+    }
+    // While the recorder is mounted the recording is still there: nothing is pruned. (With
+    // import and transcription off nothing is re-made from it either.)
+    {
+        let mut c = s.config.write().unwrap();
+        c.audio.enabled = false;
+        c.transcript.enabled = false;
+    }
+    engine.send(Command::Reconcile);
+    let (_, _, pruned, _) = until_reconciled(&events);
+    assert!(pruned.is_empty());
+    let _ = events.try_iter().count();
+
+    fake.volumes.lock().unwrap().clear();
+    engine.send(Command::Reconcile);
+    let (_, regen, pruned, _) = until_reconciled(&events);
+    assert_eq!(pruned, vec![e.id.clone()]);
+    assert_eq!(regen, 0, "nothing can be re-made without audio or text");
+    let toc = Toc::load(&s.data).unwrap();
+    assert_eq!(toc.entries.len(), 1);
+    let kept = toc.find(&other.id).unwrap();
+    assert!(kept.files.pdf.is_some());
+    assert_eq!(kept.files.audio, None);
+}
+
+#[test]
+fn reconcile_adopts_orphan_audio_in_daily_folders_only() {
+    let s = setup(&[]);
+    let day = s.data.join("2026-12-05-ZOOM");
+    std::fs::create_dir_all(&day).unwrap();
+    write_wav(&day.join("2026-12-05-101500-ZOOM.wav"), 2);
+    std::fs::write(day.join("2026-12-05-101500-ZOOM.txt"), "Stary tekst.\n").unwrap();
+    std::fs::create_dir_all(s.data.join("misc")).unwrap();
+    write_wav(&s.data.join("misc/stray.wav"), 1);
+    write_wav(&s.data.join("loose.wav"), 1);
+    {
+        let mut c = s.config.write().unwrap();
+        c.pdf.share = false;
+        c.transcript.language = Some("pl".into());
+    }
+    let fake = FakeSteps::new();
+    let (engine, events, _) = start(&s, &fake);
+
+    // Dry run: the plan, nothing written.
+    let toc = Toc::load(&s.data).unwrap();
+    let report = crate::reconcile::plan(&toc, &s.data, &s.config.read().unwrap(), &*fake).report;
+    assert_eq!(report.adopted, vec!["2026-12-05-ZOOM/2026-12-05-101500-ZOOM.wav".to_string()]);
+    assert!(!Toc::path(&s.data).exists());
+
+    engine.send(Command::Reconcile);
+    let (ev, regen, _, adopted) = until_reconciled(&events);
+    assert_eq!((regen, adopted), (1, 1));
+    assert_eq!(finished(&ev), (1, 0, false));
+    let e = entries(&ev).pop().unwrap();
+    assert_eq!(e.id, "2026-12-05-101500-ZOOM");
+    assert_eq!(e.source.volume, "ZOOM");
+    assert_eq!(e.recorded_at, NaiveDate::from_ymd_opt(2026, 12, 5).unwrap().and_hms_opt(10, 15, 0));
+    assert_eq!(statuses(&e), (StepStatus::Done, StepStatus::Done, StepStatus::Done, StepStatus::Done, StepStatus::Off));
+    assert_eq!(fake.calls("transcribe"), 0, "the existing .txt is used");
+    // A new entry: prettify names it by its title.
+    assert!(e.basename.starts_with("2026-12-05-spotkanie"), "{}", e.basename);
+    assert!(s.data.join(e.files.pdf.as_ref().unwrap()).is_file());
+    let toc = Toc::load(&s.data).unwrap();
+    assert_eq!(toc.entries.len(), 1);
+
+    // Adopted once only.
+    engine.send(Command::Reconcile);
+    let (_, regen, _, adopted) = until_reconciled(&events);
+    assert_eq!((regen, adopted), (0, 0));
+}
+
+#[test]
+fn changing_the_data_folder_reconciles_it() {
+    let s = setup(&[]);
+    let other = s.data.parent().unwrap().join("other");
+    let day = other.join("2026-12-05-ZOOM");
+    std::fs::create_dir_all(&day).unwrap();
+    write_wav(&day.join("2026-12-05-101500-ZOOM.wav"), 1);
+    {
+        let mut c = s.config.write().unwrap();
+        c.transcript.enabled = false;
+        c.pdf.enabled = false;
+    }
+    let fake = FakeSteps::new();
+    let (engine, events, _) = start(&s, &fake);
+    s.config.write().unwrap().data_dir = Some(other.clone());
+    engine.send(Command::ConfigChanged);
+    let (_, regen, _, adopted) = until_reconciled(&events);
+    assert_eq!((regen, adopted), (0, 1));
+    assert_eq!(Toc::load(&other).unwrap().entries.len(), 1);
 }

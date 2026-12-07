@@ -8,6 +8,8 @@
 //! `notkara.json` behind a mutex; the engine is its only writer.
 
 mod pipeline;
+mod reconcile;
+mod remove;
 mod steps;
 mod text;
 mod worker;
@@ -18,6 +20,15 @@ mod tests;
 use crossbeam_channel::{Receiver, Sender};
 use notkara_core::{Config, Entry, Volume, VolumeEvent, VolumeWatcher};
 use std::path::PathBuf;
+
+pub use reconcile::ReconcileReport;
+
+/// What `Command::Reconcile` would do now, without changing anything (dry run).
+pub fn check(config: &Config) -> anyhow::Result<ReconcileReport> {
+    let data_dir = config.data_dir();
+    let toc = notkara_core::Toc::load(&data_dir)?;
+    Ok(reconcile::plan(&toc, &data_dir, config, &steps::RealSteps).report)
+}
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -27,12 +38,19 @@ pub enum Stage {
     Copying,
     Converting,
     Decoding,
+    /// Denoising and loudness normalization of the audio for transcription.
+    Cleaning,
+    DownloadingDiarizer,
+    /// Telling speakers apart.
+    Diarizing,
     DownloadingAsrModel,
     Transcribing,
     DownloadingLlm,
     Prettifying,
     Typesetting,
     Sharing,
+    /// Deleting the recording from the recorder.
+    Removing,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +69,12 @@ pub enum Event {
     JobFinished { volume: Volume, done: usize, failed: usize, cancelled: bool },
     /// Something went wrong outside a single entry (e.g. data folder not writable).
     Error(String),
+    /// The data folder was checked against `notkara.json` (`Command::Reconcile`, also run at
+    /// start and when the data folder changes). Already saved to notkara.json; changed and adopted
+    /// entries were sent as `EntryUpdated`. `pruned`: ids removed from the ToC (drop them).
+    /// When `regenerate > 0`, a job follows (`JobStarted` … `JobFinished`, empty volume name)
+    /// that re-creates the missing files.
+    Reconciled { regenerate: usize, pruned: Vec<String>, adopted: usize },
 }
 
 /// Commands the engine accepts.
@@ -62,6 +86,13 @@ pub enum Command {
     ProcessFile { path: PathBuf, volume_name: String },
     /// Re-run the steps that failed or are now enabled for an existing entry.
     Redo { entry_id: String },
+    /// Make the notes and PDF for an entry now, even if Prettify or PDF are off in the settings
+    /// (the user clicked a missing PDF). Runs the transcript first if it is missing.
+    MakeNotes { entry_id: String },
+    /// Check the data folder against notkara.json: forget files that are gone, re-create missing
+    /// ones the settings ask for, prune entries with nothing left, adopt unknown audio files in
+    /// daily folders. Sent automatically by `Engine::start(_, true)`. See `reconcile.rs`.
+    Reconcile,
     /// Stop the current job after the current step (queued jobs are dropped too).
     Cancel,
     /// Re-read the settings (the `Arc<RwLock<Config>>` changed) and re-announce volumes.
@@ -80,10 +111,12 @@ pub struct Engine {
 
 impl Engine {
     /// Start the worker and the volume watcher. `watch_volumes: false` for the CLI's one-shot
-    /// commands.
+    /// commands. With `watch_volumes`, a `Command::Reconcile` is queued first (the startup check
+    /// of the data folder).
     pub fn start(config: Arc<RwLock<Config>>, watch_volumes: bool) -> (Engine, Receiver<Event>) {
         let (mut engine, events, volume_tx) = Self::start_with(config, Arc::new(steps::RealSteps));
         if watch_volumes {
+            engine.send(Command::Reconcile);
             engine._watcher = Some(VolumeWatcher::spawn(WATCH_INTERVAL, move |e| {
                 let _ = volume_tx.send(e);
             }));

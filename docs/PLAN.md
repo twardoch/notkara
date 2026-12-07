@@ -63,7 +63,7 @@ are fine; changing a signature means updating every caller and this file.
 
 1. `SourceRef { volume, path (relative), size, modified }`. Skip it if `notkara.json` has an
    entry for it whose enabled steps are all `Done` ("yet-unprocessed" = not in the ToC).
-   **Never write to the recorder.**
+   The recorder is read-only except for the opt-in "Remove from recorder" (step 11).
 2. `recorded_at` = `audio::recording_time` or else the file's mtime in local time.
 3. Daily folder = data folder / `YYYY-MM-DD-VOLUMENAME` (date of the recording). Create it.
 4. `basename` = `unique_basename(YYYY-MM-DD-HHMMSS-VOLUMENAME)`; `id` = that first basename.
@@ -79,6 +79,26 @@ are fine; changing a signature means updating every caller and this file.
 10. After every step: update the entry, save `notkara.json` atomically, send `EntryUpdated`.
     A failed step marks `Failed`, records the error and the steps depending on it are skipped; the
     job continues with the next recording. `Redo` re-runs failed / newly enabled steps.
+11. **Remove from recorder** (opt-in, `audio.remove_from_recorder`): only after every enabled step
+    of the entry is `Done` and nothing was cancelled, and only when the imported copy verifies
+    (same-format copy: size + BLAKE3; MP3: probes with a duration) and the source still matches
+    the recorded size/mtime, with no symlinks and the path inside the mounted volume. Sidecar
+    files stay. Rules in `crates/engine/src/remove.rs`.
+
+The transcript step cleans the audio (`TranscriptAction.clean_audio`: loudness to −20 LUFS,
+gentle speech leveler, denoise only when the recording is noisy, −1 dBFS limiter; see
+`docs/research/audio-preprocessing.md`) and tells speakers apart (`speakers`: speakrs /
+pyannote community-1, words assigned to speaker turns; see `docs/research/diarization.md`).
+Diarization gets the un-denoised signal. A diarization failure only drops the labels.
+
+`MakeNotes(id)` (the GUI's PDF click when the PDF is missing) runs transcript (if needed),
+prettify (if the `.md` is missing) and PDF, regardless of the on/off switches.
+
+**Reconcile** (on startup and when the data folder changes; `notkara-cli check [--dry-run]`):
+compares `notkara.json`, the daily folders and the mounted recorders. Missing derived files are
+re-made (names kept, only what is missing, only for enabled steps, only when audio or a
+transcript is available); entries with no local file and no source on a mounted recorder are
+pruned; unreferenced audio in daily folders is adopted. Rules in `crates/engine/src/reconcile.rs`.
 
 Models are loaded once and reused across the recordings of a job (the asr and llm crates cache
 the loaded model keyed by path).

@@ -1,23 +1,67 @@
-//! The window: a status line on top, the journal below, settings as a sheet over the journal.
+//! The window: a status line on top, the journal below; the settings sheet and the notes
+//! viewer replace the journal when open (Cmd+, toggles the settings, Esc goes back).
 
 use crate::demo::{self, Demo};
-use crate::devshot::DevShots;
+use crate::devshot::{DevShots, ShotView};
 use crate::i18n::{self, Lang};
-use crate::model::{self, StatusLine, StatusModel};
+use crate::model::{self, NavKey, PendingOpens, Resolution, Screens, StatusLine, StatusModel, Want};
 use crate::settings::{self, ModelState};
 use crate::style;
 use crate::tr;
+use crate::viewer::{NoteView, ViewerAction};
 use crossbeam_channel::Receiver;
-use eframe::egui::{self, Align, Layout, RichText, Sense};
+use eframe::egui::{self, Align, Key, KeyboardShortcut, Layout, Modifiers, RichText, Sense};
 use notkara_core::{Config, Entry, RecorderConfig, Toc, Volume};
 use notkara_engine::{Command, Engine, Event};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// eframe storage key for the volumes the user chose to ignore.
 const IGNORED_KEY: &str = "ignored_volumes";
+
+/// Cmd+, on macOS, Ctrl+, elsewhere: open or close the settings.
+const SETTINGS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+
+/// Whether journal files exist, re-checked at most every two seconds (rows ask every frame).
+#[derive(Default)]
+struct FileCache(HashMap<PathBuf, (Instant, bool)>);
+
+impl FileCache {
+    const FRESH: Duration = Duration::from_secs(2);
+
+    fn exists(&mut self, path: &Path) -> bool {
+        let now = Instant::now();
+        match self.0.get(path) {
+            Some((at, exists)) if now.duration_since(*at) < Self::FRESH => *exists,
+            _ => {
+                let exists = path.is_file();
+                self.0.insert(path.to_owned(), (now, exists));
+                exists
+            }
+        }
+    }
+
+    /// Files may have appeared (an engine event): check again.
+    fn forget(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// The file of an entry that a click wants, relative to the data folder.
+fn wanted_file(entry: &Entry, want: Want) -> Option<&String> {
+    match want {
+        Want::Notes => entry.files.markdown.as_ref(),
+        Want::Pdf => entry.files.pdf.as_ref(),
+    }
+}
+
+/// What a journal row was clicked for.
+enum RowAction {
+    Retry(String),
+    Open(String, Want),
+}
 
 /// The real engine or the demo script; both take the same commands.
 enum Backend {
@@ -63,6 +107,11 @@ pub struct NotkaraApp {
     notice: Option<String>,
     /// `NOTKARA_SCREENSHOT`: planned screenshots (development aid).
     shots: Option<DevShots>,
+    /// The notes viewer, when open (it replaces the journal).
+    viewer: Option<NoteView>,
+    /// Notes or PDFs to open as soon as the engine has made them.
+    pending: PendingOpens,
+    files: FileCache,
 }
 
 impl NotkaraApp {
@@ -73,22 +122,26 @@ impl NotkaraApp {
         if demo && config.recorder("INSTAMIC").is_none() {
             config.recorders.push(RecorderConfig { volume_name: "INSTAMIC".into(), enabled: true });
         }
+        // Demo only: sample files go to a temporary folder, never the user's data folder.
+        if demo {
+            config.data_dir = Some(demo::prepare_folder());
+        }
         // Demo only: try the other language without touching the saved settings.
         if demo && let Ok(lang) = std::env::var("NOTKARA_LANG") {
             config.ui.language = lang;
         }
         i18n::set_language(Lang::resolve(&config.ui.language));
         let shared = Arc::new(RwLock::new(config.clone()));
-        let (backend, events) = if demo {
+        let (backend, events, toc) = if demo {
             let ctx = cc.egui_ctx.clone();
-            let (d, rx) = Demo::start(shared.clone(), move || ctx.request_repaint());
-            (Backend::Demo(d), rx)
+            let entries = demo::sample_entries();
+            let (d, rx) = Demo::start(shared.clone(), entries.clone(), move || ctx.request_repaint());
+            (Backend::Demo(d), rx, Toc { entries, ..Toc::default() })
         } else {
             let (e, rx) = Engine::start(shared.clone(), true);
-            (Backend::Engine(e), rx)
+            (Backend::Engine(e), rx, load_toc(&config.data_dir()))
         };
         let ignored = cc.storage.and_then(|s| eframe::get_value(s, IGNORED_KEY)).unwrap_or_default();
-        let toc = if demo { Toc { entries: demo::sample_entries(), ..Toc::default() } } else { load_toc(&config.data_dir()) };
         let models = ModelState::default();
         models.refresh(&config, cc.egui_ctx.clone());
         Self {
@@ -104,13 +157,18 @@ impl NotkaraApp {
             models,
             notice: None,
             shots: DevShots::from_env(),
+            viewer: None,
+            pending: PendingOpens::default(),
+            files: FileCache::default(),
         }
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
         let mut reload = false;
+        let mut any = false;
         while let Ok(event) = self.events.try_recv() {
             log::debug!("event: {event:?}");
+            any = true;
             reload |= self.status.apply(&event);
             if let Event::EntryUpdated(entry) = event {
                 self.toc.upsert(entry);
@@ -120,6 +178,98 @@ impl NotkaraApp {
             self.reload_toc();
             self.models.refresh(&self.draft, ctx.clone());
         }
+        if any {
+            self.files.forget();
+            self.settle_pending();
+            self.refresh_viewer();
+        }
+    }
+
+    /// Open what became ready; forget what will not come.
+    fn settle_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let data_dir = self.draft.data_dir();
+        let idle = self.status.job.is_none();
+        let files = &mut self.files;
+        let done = self.pending.resolve(&self.toc.entries, idle, |entry, want| {
+            wanted_file(entry, want).is_some_and(|rel| files.exists(&data_dir.join(rel)))
+        });
+        for r in done {
+            match r {
+                Resolution::Open { entry_id, want: Want::Notes } => self.open_notes(&entry_id),
+                Resolution::Open { entry_id, want: Want::Pdf } => {
+                    if let Some(rel) = self.entry(&entry_id).and_then(|e| e.files.pdf.clone()) {
+                        reveal(&data_dir.join(rel), false);
+                    }
+                }
+                Resolution::GaveUp { entry_id } => log::info!("{entry_id}: the notes could not be made"),
+            }
+        }
+    }
+
+    fn entry(&self, id: &str) -> Option<&Entry> {
+        self.toc.entries.iter().find(|e| e.id == id)
+    }
+
+    /// The viewer's title, subtitle and file for an entry.
+    fn note_of(&self, entry: &Entry) -> Option<(PathBuf, String, String)> {
+        let rel = entry.files.markdown.as_ref()?;
+        Some((self.draft.data_dir().join(rel), model::entry_title(entry).to_owned(), model::entry_subtitle(entry, model::today())))
+    }
+
+    /// Show an entry's notes in the viewer.
+    fn open_notes(&mut self, entry_id: &str) {
+        let Some((path, title, subtitle)) = self.entry(entry_id).and_then(|e| self.note_of(e)) else { return };
+        self.viewer = Some(NoteView::open(entry_id, path, title, subtitle));
+        self.settings_open = false;
+    }
+
+    /// The open note's entry changed (renamed after its title, rewritten): follow it.
+    fn refresh_viewer(&mut self) {
+        let Some(id) = self.viewer.as_ref().map(|v| v.entry_id.clone()) else { return };
+        if let Some((path, title, subtitle)) = self.entry(&id).and_then(|e| self.note_of(e))
+            && let Some(v) = &mut self.viewer
+        {
+            v.refresh(path, title, subtitle);
+        }
+    }
+
+    /// A click on a row's notes or PDF icon: open the file, or have the engine make it first.
+    fn open_or_make(&mut self, entry_id: &str, want: Want) {
+        let data_dir = self.draft.data_dir();
+        let Some(entry) = self.entry(entry_id).cloned() else { return };
+        let exists = wanted_file(&entry, want).is_some_and(|rel| self.files.exists(&data_dir.join(rel)));
+        if exists {
+            match want {
+                Want::Notes => self.open_notes(entry_id),
+                Want::Pdf => {
+                    if let Some(rel) = &entry.files.pdf {
+                        reveal(&data_dir.join(rel), false);
+                    }
+                }
+            }
+            return;
+        }
+        if !self.pending.is_waiting(entry_id) {
+            self.backend.send(Command::MakeNotes { entry_id: entry_id.to_owned() });
+        }
+        self.pending.request(&entry, want);
+    }
+
+    /// The longest note in the journal (for the viewer screenshot).
+    fn longest_note(&self) -> Option<String> {
+        let data_dir = self.draft.data_dir();
+        self.toc
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let len = std::fs::metadata(data_dir.join(e.files.markdown.as_ref()?)).ok()?.len();
+                Some((len, e.id.clone()))
+            })
+            .max()
+            .map(|(_, id)| id)
     }
 
     fn reload_toc(&mut self) {
@@ -151,6 +301,8 @@ impl NotkaraApp {
         }
         if old.data_dir() != self.draft.data_dir() {
             self.reload_toc();
+            self.pending.clear();
+            self.viewer = None;
         }
         if old.transcript != self.draft.transcript {
             self.models.refresh(&self.draft, ctx.clone());
@@ -162,6 +314,23 @@ impl NotkaraApp {
         match self.draft.recorders.iter_mut().find(|r| r.volume_name == volume.name) {
             Some(r) => r.enabled = true,
             None => self.draft.recorders.push(RecorderConfig { volume_name: volume.name.clone(), enabled: true }),
+        }
+    }
+
+    /// Cmd+, toggles the settings; Esc closes the settings, else the viewer.
+    fn keys(&mut self, ctx: &egui::Context, popup_open: bool) {
+        let toggle = ctx.input_mut(|i| i.consume_shortcut(&SETTINGS_SHORTCUT));
+        let back = !popup_open && ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut screens = Screens { settings: self.settings_open, viewer: self.viewer.is_some() };
+        if toggle {
+            screens = screens.on_key(NavKey::ToggleSettings);
+        }
+        if back {
+            screens = screens.on_key(NavKey::Back);
+        }
+        self.settings_open = screens.settings;
+        if !screens.viewer {
+            self.viewer = None;
         }
     }
 
@@ -180,6 +349,7 @@ impl NotkaraApp {
             StatusLine::Connected { .. } => style::ok(theme),
             StatusLine::Working { .. } => style::accent(theme),
             StatusLine::Error(_) => style::warning(theme),
+            StatusLine::Restored(_) => style::ok(theme),
         };
         egui::Sides::new().shrink_left().show(
             ui,
@@ -189,9 +359,8 @@ impl NotkaraApp {
                 ui.add(egui::Label::new(RichText::new(line.text()).color(ui.visuals().strong_text_color())).truncate());
             },
             |ui| {
-                let gear = ui
-                    .add(egui::Button::new(RichText::new("⚙").size(16.0)).frame(false))
-                    .on_hover_text(tr!("settings.open"));
+                let tip = format!("{} ({})", tr!("settings.open"), ui.ctx().format_shortcut(&SETTINGS_SHORTCUT));
+                let gear = ui.add(egui::Button::new(RichText::new("⚙").size(16.0)).frame(false)).on_hover_text(tip);
                 if gear.clicked() {
                     self.settings_open = !self.settings_open;
                 }
@@ -199,6 +368,7 @@ impl NotkaraApp {
                     StatusLine::Working { .. } => {
                         if ui.add(egui::Button::new("✖").small().frame(false)).on_hover_text(tr!("status.cancel")).clicked() {
                             self.backend.send(Command::Cancel);
+                            self.pending.clear();
                         }
                     }
                     StatusLine::Connected { pending, .. } if *pending > 0 => {
@@ -208,11 +378,11 @@ impl NotkaraApp {
                             self.backend.send(Command::Process(r.volume.clone()));
                         }
                     }
-                    StatusLine::Error(_) => {
-                        if ui.add(egui::Button::new("✖").small().frame(false)).on_hover_text(tr!("status.dismiss")).clicked() {
-                            self.notice = None;
-                            self.status.error = None;
-                        }
+                    StatusLine::Error(_)
+                        if ui.add(egui::Button::new("✖").small().frame(false)).on_hover_text(tr!("status.dismiss")).clicked() =>
+                    {
+                        self.notice = None;
+                        self.status.error = None;
                     }
                     _ => {}
                 }
@@ -254,28 +424,31 @@ impl NotkaraApp {
         }
         let data_dir = self.draft.data_dir();
         let today = model::today();
-        let mut redo = None;
+        let mut action = None;
+        let (toc, files, pending) = (&self.toc, &mut self.files, &self.pending);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for day in model::group_by_day(&self.toc.entries) {
+            for day in model::group_by_day(&toc.entries) {
                 ui.add_space(6.0);
                 ui.label(RichText::new(model::day_label(day.date, today)).family(style::semibold()).size(11.0).color(ui.visuals().weak_text_color()));
                 for entry in day.entries {
-                    if let Some(id) = entry_row(ui, entry, &data_dir) {
-                        redo = Some(id);
+                    if let Some(a) = entry_row(ui, entry, &data_dir, files, pending.is_waiting(&entry.id)) {
+                        action = Some(a);
                     }
                 }
             }
             ui.add_space(8.0);
         });
-        if let Some(entry_id) = redo {
-            self.backend.send(Command::Redo { entry_id });
+        match action {
+            Some(RowAction::Retry(entry_id)) => self.backend.send(Command::Redo { entry_id }),
+            Some(RowAction::Open(entry_id, want)) => self.open_or_make(&entry_id, want),
+            None => {}
         }
     }
 }
 
-/// One journal row. Returns the entry id when Retry was clicked.
-fn entry_row(ui: &mut egui::Ui, entry: &Entry, data_dir: &Path) -> Option<String> {
-    let mut retry = None;
+/// One journal row. `waiting`: the user asked for notes or a PDF the engine is making.
+fn entry_row(ui: &mut egui::Ui, entry: &Entry, data_dir: &Path, files: &mut FileCache, waiting: bool) -> Option<RowAction> {
+    let mut action = None;
     let theme = ui.ctx().theme();
     let time = model::entry_time(entry).map(|t| t.format("%H:%M").to_string()).unwrap_or_default();
     egui::Sides::new().shrink_left().height(22.0).show(
@@ -294,14 +467,8 @@ fn entry_row(ui: &mut egui::Ui, entry: &Entry, data_dir: &Path) -> Option<String
             ui.add(egui::Label::new(model::entry_title(entry)).truncate());
         },
         |ui| {
-            let open = |ui: &mut egui::Ui, icon: &str, tip: &str, rel: Option<&String>| {
-                let Some(rel) = rel else { return };
-                if icon_button(ui, icon).on_hover_text(tip).clicked() {
-                    reveal(&data_dir.join(rel), false);
-                }
-            };
             // Right to left: folder, audio, notes, PDF.
-            if icon_button(ui, "🗀").on_hover_text(tr!("journal.open_folder")).clicked() {
+            if icon_button(ui, "🗀", false).on_hover_text(tr!("journal.open_folder")).clicked() {
                 let target = [&entry.files.pdf, &entry.files.audio, &entry.files.transcript]
                     .into_iter()
                     .flatten()
@@ -310,12 +477,27 @@ fn entry_row(ui: &mut egui::Ui, entry: &Entry, data_dir: &Path) -> Option<String
                     .unwrap_or_else(|| data_dir.join(&entry.folder));
                 reveal(&target, true);
             }
-            open(ui, "🔊", &tr!("journal.open_audio"), entry.files.audio.as_ref());
-            open(ui, "📝", &tr!("journal.open_markdown"), entry.files.markdown.as_ref().or(entry.files.transcript.as_ref()));
-            open(ui, "📄", &tr!("journal.open_pdf"), entry.files.pdf.as_ref());
-            if model::has_failure(entry) {
+            if let Some(rel) = &entry.files.audio
+                && icon_button(ui, "🔊", false).on_hover_text(tr!("journal.open_audio")).clicked()
+            {
+                reveal(&data_dir.join(rel), false);
+            }
+            // Notes and PDF are always offered: a missing one is made on click (dimmed icon).
+            for (want, icon, open_tip, make_tip) in [
+                (Want::Notes, "📝", "journal.open_markdown", "journal.make_notes"),
+                (Want::Pdf, "📄", "journal.open_pdf", "journal.make_pdf"),
+            ] {
+                let exists = wanted_file(entry, want).is_some_and(|rel| files.exists(&data_dir.join(rel)));
+                let tip = tr!(if exists { open_tip } else { make_tip });
+                if icon_button(ui, icon, !exists).on_hover_text(tip).clicked() {
+                    action = Some(RowAction::Open(entry.id.clone(), want));
+                }
+            }
+            if waiting {
+                ui.add(egui::Spinner::new().size(12.0)).on_hover_text(tr!("journal.working"));
+            } else if model::has_failure(entry) {
                 if ui.small_button(tr!("journal.retry")).clicked() {
-                    retry = Some(entry.id.clone());
+                    action = Some(RowAction::Retry(entry.id.clone()));
                 }
                 ui.label(RichText::new("⚠").color(style::warning(theme))).on_hover_text(model::failure_text(entry));
             } else if model::is_pending(entry) {
@@ -323,15 +505,20 @@ fn entry_row(ui: &mut egui::Ui, entry: &Entry, data_dir: &Path) -> Option<String
             }
         },
     );
-    retry
+    action
 }
 
-fn icon_button(ui: &mut egui::Ui, icon: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(icon).size(14.0)).frame(false))
+/// A frameless icon; `dim` for an action that makes the file first.
+fn icon_button(ui: &mut egui::Ui, icon: &str, dim: bool) -> egui::Response {
+    let mut text = RichText::new(icon).size(14.0);
+    if dim {
+        text = text.color(ui.visuals().weak_text_color().gamma_multiply(0.7));
+    }
+    ui.add(egui::Button::new(text).frame(false))
 }
 
 /// Open a file with its app, or show it in the file manager.
-fn reveal(path: &Path, in_folder: bool) {
+pub(crate) fn reveal(path: &Path, in_folder: bool) {
     let result = if in_folder {
         if cfg!(target_os = "macos") && path.exists() {
             std::process::Command::new("open").arg("-R").arg(path).spawn().map(|_| ())
@@ -364,14 +551,31 @@ impl eframe::App for NotkaraApp {
         if ctx.input(|i| i.viewport().close_requested()) && craft_quit::quit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if let Some(shots) = &mut self.shots {
-            if let Some(settings) = shots.wants_settings() {
-                self.settings_open = settings;
+        if let Some(view) = self.shots.as_ref().and_then(DevShots::wants_view) {
+            match view {
+                ShotView::Journal => {
+                    self.settings_open = false;
+                    self.viewer = None;
+                }
+                ShotView::Settings => self.settings_open = true,
+                ShotView::Viewer { at_end } => {
+                    self.settings_open = false;
+                    if self.viewer.is_none()
+                        && let Some(id) = self.longest_note()
+                    {
+                        self.open_notes(&id);
+                    }
+                    if at_end && let Some(v) = &mut self.viewer {
+                        v.scroll_to_end();
+                    }
+                }
             }
-            if shots.tick(ctx) {
-                self.shots = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+        }
+        if let Some(shots) = &mut self.shots
+            && shots.tick(ctx)
+        {
+            self.shots = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let busy = self.status.job.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
@@ -379,6 +583,8 @@ impl eframe::App for NotkaraApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // A popup (combo box) open at the start of the frame takes Esc for itself.
+        let popup_open = egui::Popup::is_any_open(&ctx);
         let panel_fill = ui.visuals().panel_fill;
         egui::Panel::top("status")
             .frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin { left: 10, right: 8, top: 8, bottom: 6 }))
@@ -393,10 +599,15 @@ impl eframe::App for NotkaraApp {
                             self.settings_open = false;
                         }
                     });
+                } else if let Some(viewer) = &mut self.viewer {
+                    if viewer.show(ui) == Some(ViewerAction::Back) {
+                        self.viewer = None;
+                    }
                 } else {
                     self.journal(ui);
                 }
             });
+        self.keys(&ctx, popup_open);
         self.commit_settings(&ctx);
     }
 

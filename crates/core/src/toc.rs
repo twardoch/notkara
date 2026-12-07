@@ -50,6 +50,10 @@ pub enum StepStatus {
 pub struct EntryFiles {
     /// Relative to the data folder, e.g. `2026-12-07-INSTAMIC/2026-12-07-team-sync.wav`.
     pub audio: Option<String>,
+    /// How `audio` was made: `original` (byte copy of the recording) or `clean` (MP3 of the
+    /// cleaned-up sound). `None` in entries written before this field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_format: Option<crate::AudioFormat>,
     pub transcript: Option<String>,
     pub markdown: Option<String>,
     pub html: Option<String>,
@@ -79,6 +83,8 @@ pub struct Entry {
     pub pdf: StepStatus,
     pub share: StepStatus,
     pub processed_at: Option<DateTime<Local>>,
+    /// When the recording was deleted from the recorder (`AudioAction::remove_from_recorder`).
+    pub removed_from_recorder_at: Option<DateTime<Local>>,
     /// Last error per failed step, human-readable.
     pub errors: Vec<String>,
 }

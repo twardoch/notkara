@@ -45,6 +45,8 @@ pub enum StatusLine {
     Connected { name: String, pending: usize, last: Option<JobResult> },
     Working { index: usize, total: usize, stage: Option<Stage>, fraction: f32 },
     Error(String),
+    /// Files missing from the data folder were made again (shown briefly).
+    Restored(usize),
 }
 
 /// State fed by engine events.
@@ -55,9 +57,14 @@ pub struct StatusModel {
     pub last_result: Option<JobResult>,
     /// The last error outside a single entry, until dismissed or a new job starts.
     pub error: Option<String>,
+    /// "Restored N files": how many and when (after a reconcile that regenerated files).
+    pub restored: Option<(usize, std::time::Instant)>,
 }
 
 impl StatusModel {
+    /// How long "Restored N files" stays on the status line.
+    pub const RESTORED_FOR: std::time::Duration = std::time::Duration::from_secs(8);
+
     /// Update from one engine event. Returns true when the journal should be re-read
     /// from `notkara.json` (a job ended).
     pub fn apply(&mut self, event: &Event) -> bool {
@@ -99,6 +106,13 @@ impl StatusModel {
                 return true;
             }
             Event::Error(message) => self.error = Some(message.clone()),
+            // notkara.json was reconciled with the data folder (and saved): re-read it.
+            Event::Reconciled { regenerate, .. } => {
+                if *regenerate > 0 {
+                    self.restored = Some((*regenerate, std::time::Instant::now()));
+                }
+                return true;
+            }
         }
         false
     }
@@ -118,6 +132,11 @@ impl StatusModel {
     pub fn line(&self) -> StatusLine {
         if let Some(job) = &self.job {
             return StatusLine::Working { index: job.index, total: job.total, stage: job.stage, fraction: job.fraction };
+        }
+        if let Some((n, at)) = self.restored
+            && at.elapsed() < Self::RESTORED_FOR
+        {
+            return StatusLine::Restored(n);
         }
         if let Some(e) = &self.error {
             return StatusLine::Error(e.clone());
@@ -161,6 +180,7 @@ impl StatusLine {
                 s
             }
             StatusLine::Error(e) => e.clone(),
+            StatusLine::Restored(n) => tr!("status.restored", count = n),
         }
     }
 }
@@ -171,6 +191,10 @@ pub fn stage_text(stage: Stage) -> String {
         Stage::Copying => "stage.copying",
         Stage::Converting => "stage.converting",
         Stage::Decoding => "stage.decoding",
+        Stage::Cleaning => "stage.cleaning",
+        Stage::DownloadingDiarizer => "stage.downloading_diarizer",
+        Stage::Diarizing => "stage.diarizing",
+        Stage::Removing => "stage.removing",
         Stage::DownloadingAsrModel => "stage.downloading_asr",
         Stage::Transcribing => "stage.transcribing",
         Stage::DownloadingLlm => "stage.downloading_llm",
@@ -288,6 +312,134 @@ pub fn failure_text(entry: &Entry) -> String {
     s
 }
 
+/// The line under the title in the notes viewer: "Monday, 7 December · 10:15 · 10 min".
+pub fn entry_subtitle(entry: &Entry, today: NaiveDate) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = entry_time(entry) {
+        parts.push(day_label(Some(t.date()), today));
+        if t.time() != NaiveTime::MIN {
+            parts.push(t.format("%H:%M").to_string());
+        }
+    }
+    if let Some(secs) = entry.duration_secs.filter(|s| *s > 0.0) {
+        parts.push(tr!("viewer.minutes", count = ((secs / 60.0).round() as i64).max(1)));
+    }
+    parts.join(" · ")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Navigation
+
+/// Which sheets cover the journal: the settings sheet over everything, else the viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Screens {
+    pub settings: bool,
+    pub viewer: bool,
+}
+
+/// The keys that move between screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    /// Cmd+, (Ctrl+, off macOS).
+    ToggleSettings,
+    /// Esc.
+    Back,
+}
+
+impl Screens {
+    pub fn on_key(self, key: NavKey) -> Screens {
+        match key {
+            NavKey::ToggleSettings => Screens { settings: !self.settings, ..self },
+            NavKey::Back if self.settings => Screens { settings: false, ..self },
+            NavKey::Back => Screens { viewer: false, ..self },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Open when ready"
+
+/// What a click on a missing file asked to open once the engine has made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Notes,
+    Pdf,
+}
+
+impl Want {
+    /// The step whose failure means the file will not come.
+    fn step(self, entry: &Entry) -> StepStatus {
+        match self {
+            Want::Notes => entry.prettify,
+            Want::Pdf => entry.pdf,
+        }
+    }
+}
+
+/// What became of a waiting request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// The file is there: open it.
+    Open { entry_id: String, want: Want },
+    /// It will not come (the step failed, or the entry is gone).
+    GaveUp { entry_id: String },
+}
+
+#[derive(Debug, Clone)]
+struct Waiting {
+    want: Want,
+    /// The entry when the request was made: a failure that was already there is not news.
+    snapshot: Entry,
+}
+
+/// Entries the user asked to open whose file is not made yet (one request per entry; a new
+/// click replaces the old request).
+#[derive(Debug, Default)]
+pub struct PendingOpens {
+    waiting: BTreeMap<String, Waiting>,
+}
+
+impl PendingOpens {
+    pub fn request(&mut self, entry: &Entry, want: Want) {
+        self.waiting.insert(entry.id.clone(), Waiting { want, snapshot: entry.clone() });
+    }
+
+    pub fn is_waiting(&self, entry_id: &str) -> bool {
+        self.waiting.contains_key(entry_id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// Settle what can be settled against the current journal. `ready` says whether the wanted
+    /// file exists; `idle`: no job is running, so a failed step is final.
+    pub fn resolve(&mut self, entries: &[Entry], idle: bool, mut ready: impl FnMut(&Entry, Want) -> bool) -> Vec<Resolution> {
+        let mut out = Vec::new();
+        self.waiting.retain(|id, w| {
+            let Some(entry) = entries.iter().find(|e| &e.id == id) else {
+                out.push(Resolution::GaveUp { entry_id: id.clone() });
+                return false;
+            };
+            if ready(entry, w.want) {
+                out.push(Resolution::Open { entry_id: id.clone(), want: w.want });
+                return false;
+            }
+            let failed = w.want.step(entry) == StepStatus::Failed || entry.transcript == StepStatus::Failed;
+            if idle && failed && *entry != w.snapshot {
+                out.push(Resolution::GaveUp { entry_id: id.clone() });
+                return false;
+            }
+            true
+        });
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +555,117 @@ mod tests {
         m.apply(&Event::VolumeMounted { volume: vol("B"), is_recorder: true });
         m.apply(&Event::Pending { volume: vol("B"), count: 2 });
         assert_eq!(m.current_recorder().map(|v| v.volume.name.as_str()), Some("B"));
+    }
+
+    #[test]
+    fn reconcile_is_quiet_unless_files_were_restored() {
+        let _g = english();
+        let mut m = StatusModel::default();
+        assert!(m.apply(&Event::Reconciled { regenerate: 0, pruned: vec!["x".into()], adopted: 2 }));
+        assert_eq!(m.line(), StatusLine::Waiting);
+        assert!(m.apply(&Event::Reconciled { regenerate: 3, pruned: Vec::new(), adopted: 0 }));
+        assert_eq!(m.line().text(), "Restored 3 files");
+        // The regenerating job takes over the line.
+        m.apply(&Event::JobStarted { volume: vol(""), total: 3 });
+        assert_eq!(m.line().text(), "Working on 1 of 3");
+        set_language(Lang::Pl);
+        assert_eq!(StatusLine::Restored(5).text(), "Odtworzono 5 plików");
+        assert_eq!(StatusLine::Restored(2).text(), "Odtworzono 2 pliki");
+        set_language(Lang::En);
+    }
+
+    #[test]
+    fn new_stages_have_text() {
+        let _g = english();
+        for (stage, text) in [
+            (Stage::Cleaning, "Cleaning up the sound…"),
+            (Stage::DownloadingDiarizer, "Downloading the speaker model…"),
+            (Stage::Diarizing, "Telling speakers apart…"),
+            (Stage::Removing, "Removing from the recorder…"),
+        ] {
+            assert_eq!(stage_text(stage), text);
+        }
+    }
+
+    #[test]
+    fn subtitles() {
+        let _g = english();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let mut e = entry("x", Some("2026-12-07 10:15"));
+        e.duration_secs = Some(612.0);
+        assert_eq!(entry_subtitle(&e, today), "Today · 10:15 · 10 min");
+        e.duration_secs = Some(5.0);
+        assert_eq!(entry_subtitle(&e, today), "Today · 10:15 · 1 min");
+        let undated = entry("BLIK_005", None);
+        assert_eq!(entry_subtitle(&undated, today), "");
+    }
+
+    #[test]
+    fn keys_move_between_screens() {
+        let journal = Screens::default();
+        let settings = journal.on_key(NavKey::ToggleSettings);
+        assert_eq!(settings, Screens { settings: true, viewer: false });
+        assert_eq!(settings.on_key(NavKey::ToggleSettings), journal);
+        assert_eq!(settings.on_key(NavKey::Back), journal);
+        assert_eq!(journal.on_key(NavKey::Back), journal);
+
+        let viewer = Screens { settings: false, viewer: true };
+        assert_eq!(viewer.on_key(NavKey::Back), journal);
+        // Settings over the viewer: Esc closes the settings first, then the viewer.
+        let both = viewer.on_key(NavKey::ToggleSettings);
+        assert_eq!(both, Screens { settings: true, viewer: true });
+        assert_eq!(both.on_key(NavKey::Back), viewer);
+        assert_eq!(both.on_key(NavKey::ToggleSettings), viewer);
+    }
+
+    #[test]
+    fn pending_opens_open_when_the_file_appears() {
+        let mut e = entry("a", None);
+        e.prettify = StepStatus::Off;
+        e.pdf = StepStatus::Off;
+        let mut p = PendingOpens::default();
+        p.request(&e, Want::Pdf);
+        assert!(p.is_waiting("a"));
+        assert!(!p.is_waiting("b"));
+
+        // Nothing yet, even when idle (the job may not have started).
+        let none = |_: &Entry, _: Want| false;
+        assert!(p.resolve(std::slice::from_ref(&e), true, none).is_empty());
+
+        // Working: the PDF step is pending, then done and the file is there.
+        e.prettify = StepStatus::Done;
+        e.pdf = StepStatus::Pending;
+        assert!(p.resolve(std::slice::from_ref(&e), false, none).is_empty());
+        e.pdf = StepStatus::Done;
+        e.files.pdf = Some("d/a.pdf".into());
+        let ready = |e: &Entry, w: Want| w == Want::Pdf && e.files.pdf.is_some();
+        assert_eq!(p.resolve(std::slice::from_ref(&e), true, ready), vec![Resolution::Open { entry_id: "a".into(), want: Want::Pdf }]);
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn pending_opens_give_up_on_a_new_failure_only() {
+        let mut e = entry("a", None);
+        e.prettify = StepStatus::Failed; // An old failure: the click is the retry.
+        let mut p = PendingOpens::default();
+        p.request(&e, Want::Notes);
+        let none = |_: &Entry, _: Want| false;
+        assert!(p.resolve(std::slice::from_ref(&e), true, none).is_empty());
+
+        // The engine ran it again and it failed again; while a job runs it is not final.
+        e.errors = vec!["The language model did not answer in time.".into()];
+        assert!(p.resolve(std::slice::from_ref(&e), false, none).is_empty());
+        assert_eq!(p.resolve(std::slice::from_ref(&e), true, none), vec![Resolution::GaveUp { entry_id: "a".into() }]);
+
+        // A request for an entry that disappeared.
+        p.request(&e, Want::Pdf);
+        assert_eq!(p.resolve(&[], false, none), vec![Resolution::GaveUp { entry_id: "a".into() }]);
+
+        // A second click replaces the first request.
+        p.request(&e, Want::Pdf);
+        p.request(&e, Want::Notes);
+        let notes = |_: &Entry, w: Want| w == Want::Notes;
+        assert_eq!(p.resolve(std::slice::from_ref(&e), false, notes), vec![Resolution::Open { entry_id: "a".into(), want: Want::Notes }]);
     }
 
     #[test]

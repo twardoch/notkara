@@ -1,0 +1,33 @@
+[package]
+name = "notkara-diarize"
+description = "Who spoke when: local speaker diarization (pyannote community-1 via speakrs), models from the Hugging Face hub cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+notkara-core.workspace = true
+# SpeakerTurn (shared with the transcript merge) and the hub-cache download helpers.
+notkara-asr.workspace = true
+anyhow.workspace = true
+log.workspace = true
+
+# speakrs: a Rust port of pyannote community-1 (segmentation-3.0 + WeSpeaker ResNet34 + PLDA/VBx).
+# Pinned exactly: young crate, breaking changes every minor version; the model revision it loads
+# is pinned inside it (`speakrs::models::MODEL_REVISION`). `default-features = false` drops its
+# own downloader (`online`); we download with hf-hub like the rest of the app.
+# macOS: native CoreML (ANE/GPU), plus `cpu` as the fallback when CoreML cannot start.
+[target.'cfg(target_os = "macos")'.dependencies]
+speakrs = { version = "=0.8.1", default-features = false, features = ["coreml", "cpu"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+speakrs = { version = "=0.8.1", default-features = false, features = ["cpu"] }
+
+[dev-dependencies]
+hound = "3"
+env_logger.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

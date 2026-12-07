@@ -5,7 +5,7 @@
 //! template (with `enable_thinking=false` for reasoning models such as Qwen3), falling back to
 //! llama.cpp's built-in template matcher and finally to ChatML.
 
-use crate::{Backend, ContextExceeded};
+use crate::{Backend, ContextExceeded, Decoding, Sampling};
 use anyhow::{Context, Result, anyhow, bail};
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -197,6 +197,27 @@ impl Loaded {
 /// [`Backend`] over a loaded GGUF model.
 pub struct Gguf {
     pub loaded: Arc<Loaded>,
+    pub sampling: Sampling,
+}
+
+/// The llama.cpp sampler chain for `sampling` (no repeat penalty) or plain greedy decoding.
+fn sampler(sampling: Sampling, decoding: Decoding) -> LlamaSampler {
+    if decoding == Decoding::Greedy {
+        return LlamaSampler::greedy();
+    }
+    let mut chain = Vec::new();
+    if let Some(k) = sampling.top_k {
+        chain.push(LlamaSampler::top_k(k));
+    }
+    if let Some(p) = sampling.top_p {
+        chain.push(LlamaSampler::top_p(p, 1));
+    }
+    if let Some(p) = sampling.min_p {
+        chain.push(LlamaSampler::min_p(p, 1));
+    }
+    chain.push(LlamaSampler::temp(sampling.temperature));
+    chain.push(LlamaSampler::dist(0x5EED));
+    LlamaSampler::chain_simple(chain)
 }
 
 impl Backend for Gguf {
@@ -213,6 +234,7 @@ impl Backend for Gguf {
         system: &str,
         user: &str,
         max_tokens: usize,
+        decoding: Decoding,
         cancel: &Cancel,
         progress: &mut dyn FnMut(f32),
     ) -> Result<String> {
@@ -257,23 +279,15 @@ impl Backend for Gguf {
             ctx.decode(&mut batch).context("evaluating the prompt")?;
         }
 
-        let mut sampler = LlamaSampler::chain_simple([
-            LlamaSampler::penalties(loaded.model.n_vocab(), 256, 1.08, 0.0, 0.0),
-            LlamaSampler::top_k(40),
-            LlamaSampler::top_p(0.9, 1),
-            LlamaSampler::min_p(0.05, 1),
-            LlamaSampler::temp(0.25),
-            LlamaSampler::dist(0x5EED),
-        ]);
+        let mut sampler = sampler(self.sampling, decoding);
         let mut out: Vec<u8> = Vec::new();
         let mut logits_idx = batch.n_tokens() - 1;
-        // Answers usually end well before `max_tokens`; estimate progress against a typical length.
+        // A clean copy is about as long as its input, i.e. about 2/3 of `max_tokens`.
         let expected = (max_tokens * 2 / 3).max(1) as f32;
         for (n, pos) in (0..max_tokens).zip(tokens.len()..) {
             if cancelled(cancel) {
                 bail!("cancelled");
             }
-            // `sample` also accepts the token into the sampler state (repeat penalty).
             let token = sampler.sample(&ctx, logits_idx);
             if vocab.is_eog(token) {
                 break;

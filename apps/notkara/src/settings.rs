@@ -195,8 +195,8 @@ fn audio(ui: &mut egui::Ui, c: &mut Config) {
     ui.indent("audio", |ui| {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut c.audio.format, AudioFormat::Original, tr!("settings.original"));
-            ui.selectable_value(&mut c.audio.format, AudioFormat::Mp3, tr!("settings.mp3"));
-            if c.audio.format == AudioFormat::Mp3 {
+            ui.selectable_value(&mut c.audio.format, AudioFormat::Clean, tr!("settings.clean"));
+            if c.audio.format == AudioFormat::Clean {
                 let label = |q: Mp3Quality| match q {
                     Mp3Quality::Good => tr!("settings.mp3_good"),
                     Mp3Quality::High => tr!("settings.mp3_high"),
@@ -209,6 +209,19 @@ fn audio(ui: &mut egui::Ui, c: &mut Config) {
                 });
             }
         });
+        ui.checkbox(&mut c.audio.remove_from_recorder, tr!("settings.remove_from_recorder"));
+        if c.audio.remove_from_recorder {
+            hint(ui, &tr!("settings.remove_hint"));
+        }
+    });
+}
+
+/// A small grey line under the option it explains, aligned with the checkbox text.
+fn hint(ui: &mut egui::Ui, text: &str) {
+    let icon = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    ui.horizontal(|ui| {
+        ui.add_space(icon);
+        ui.add(egui::Label::new(RichText::new(text).small().color(ui.visuals().weak_text_color())).wrap());
     });
 }
 
@@ -245,6 +258,11 @@ fn transcript(ui: &mut egui::Ui, c: &mut Config, info: &ModelInfo) {
                 }
             });
             ui.end_row();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut t.clean_audio, tr!("settings.clean_audio"));
+            ui.add_space(6.0);
+            ui.checkbox(&mut t.speakers, tr!("settings.speakers"));
         });
         ui.checkbox(&mut t.prettify, tr!("settings.prettify"));
         if t.prettify {
@@ -297,7 +315,8 @@ fn pdf(ui: &mut egui::Ui, c: &mut Config) {
                 Theme::Modern => tr!("settings.theme_modern"),
             };
             egui::ComboBox::from_id_salt("pdf-theme").selected_text(theme_label(p.style.theme)).show_ui(ui, |ui| {
-                for t in Theme::ALL {
+                // The default (Textbook) first.
+                for t in [Theme::Textbook, Theme::Renaissance, Theme::Modern] {
                     ui.selectable_value(&mut p.style.theme, t, theme_label(t));
                 }
             });

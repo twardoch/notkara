@@ -1,13 +1,20 @@
 //! Audio handling for Notkara: probing, recording time, copying, MP3 conversion and
 //! decoding to 16 kHz mono for transcription.
 //!
+//! Speech preparation (loudness, leveler, denoise, limiter) for transcription and
+//! diarization lives in [`load_prepared`]; see `docs/research/audio-preprocessing.md`.
+//!
 //! CONTRACT: the signatures of [`probe`], [`recording_time`], [`copy_original`],
-//! [`convert_to_mp3`], [`load_mono_16k`] and [`set_title_tag`] are used by
+//! [`convert_to_mp3`], [`export_clean_mp3`], [`load_mono_16k`], [`load_prepared`] and
+//! [`set_title_tag`] are used by
 //! `notkara-engine`. Never writes to a source file (recorders are read-only to this app):
 //! every output goes to a hidden temporary file beside the destination and is renamed into
 //! place only when complete.
 
+mod clean;
 mod decode;
+#[cfg(feature = "denoise")]
+mod denoise;
 mod fsutil;
 mod metadata;
 mod mp3;
@@ -15,10 +22,15 @@ mod resample;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
-use notkara_core::{Cancel, Mp3Quality, Progress, cancelled};
+use notkara_core::{Cancel, Mp3Quality, Progress};
 use std::path::Path;
 use symphonia::core::formats::TrackType;
 
+pub use clean::{
+    AUTO_DENOISE_SNR_DB, CleanOptions, CleanStats, Denoise, LIMIT_DBFS, LISTEN_STRONG_BELOW_SNR_DB,
+    LISTEN_TARGET_LUFS, MAX_GAIN_DB, Prepared, TARGET_LUFS, export_clean_mp3, load_prepared,
+    write_wav_16k,
+};
 pub use metadata::{RiffChunk, wav_chunks};
 pub use mp3::Mp3Tags;
 
@@ -131,58 +143,12 @@ pub fn convert_to_mp3_tagged(
 
 /// Decode any supported file to mono 16 kHz `f32` (for Whisper), with a good resampler.
 ///
-/// Channels are averaged; samples are in `-1.0..=1.0`. The file is decoded and resampled in
-/// blocks, so only the output is held in memory.
+/// Channels are averaged; samples are in `-1.0..=1.0`. No cleanup ([`CleanOptions::OFF`]):
+/// the level is unchanged unless the file peaks above −1 dBFS (float recordings can exceed
+/// full scale), in which case it is turned down to fit instead of being clipped; a −1 dBFS
+/// look-ahead limiter catches the rest. The file is streamed; only the output is held.
 pub fn load_mono_16k(path: &Path, progress: Progress, cancel: &Cancel) -> Result<Vec<f32>> {
-    let mut source = decode::Source::open(path)?;
-    let ch = source.channels;
-    let rate = source.sample_rate;
-    let total = source.total_frames;
-    let mut out: Vec<f32> = Vec::with_capacity(
-        total.map(|t| (t as f64 * f64::from(ASR_SAMPLE_RATE) / f64::from(rate)) as usize + 1024).unwrap_or(0),
-    );
-    let mut resampler = if rate != ASR_SAMPLE_RATE {
-        Some(resample::StreamResampler::new(rate, ASR_SAMPLE_RATE, 1)?)
-    } else {
-        None
-    };
-    let mut mono: Vec<f32> = Vec::new();
-    let mut done: u64 = 0;
-    progress(0.0);
-    while let Some(block) = source.next_block()? {
-        if cancelled(cancel) {
-            return Err(fsutil::cancelled_error());
-        }
-        done += (block.len() / ch) as u64;
-        mono.clear();
-        if ch == 1 {
-            mono.extend_from_slice(block);
-        } else {
-            let scale = 1.0 / ch as f32;
-            mono.extend(block.chunks_exact(ch).map(|f| f.iter().sum::<f32>() * scale));
-        }
-        match resampler.as_mut() {
-            Some(rs) => rs.push(&mono, &mut |o| {
-                out.extend_from_slice(o);
-                Ok(())
-            })?,
-            None => out.extend_from_slice(&mono),
-        }
-        if let Some(t) = total.filter(|&t| t > 0) {
-            progress((done as f64 / t as f64).min(0.99) as f32);
-        }
-    }
-    if let Some(rs) = resampler {
-        rs.finish(&mut |o| {
-            out.extend_from_slice(o);
-            Ok(())
-        })?;
-    }
-    for s in &mut out {
-        *s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-    }
-    progress(1.0);
-    Ok(out)
+    Ok(load_prepared(path, &CleanOptions::OFF, progress, cancel)?.whisper)
 }
 
 /// Write/replace the ID3 title (MP3 only; other formats are left alone).

@@ -95,7 +95,7 @@ fn hostile_markdown_is_escaped() {
 
 #[test]
 fn html_document_is_complete() {
-    let style = NoteStyle::default();
+    let style = NoteStyle { theme: notkara_core::Theme::Renaissance, ..NoteStyle::default() };
     let html = render_html(PL, &meta("pl"), &style);
     assert!(html.starts_with("<!DOCTYPE html>"));
     assert!(html.contains("<html lang=\"pl\">"));

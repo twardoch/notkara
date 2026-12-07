@@ -72,23 +72,31 @@ impl Default for RecorderConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioAction {
+    /// "Import audio": copy (or convert) the recording into the daily folder.
     pub enabled: bool,
     pub format: AudioFormat,
     pub mp3_quality: Mp3Quality,
+    /// Delete the recording from the recorder once it has been imported and verified (and the
+    /// entry's other steps are done). Only applies when `enabled`.
+    pub remove_from_recorder: bool,
 }
 
 impl Default for AudioAction {
     fn default() -> Self {
-        Self { enabled: true, format: AudioFormat::Original, mp3_quality: Mp3Quality::High }
+        Self { enabled: true, format: AudioFormat::Clean, mp3_quality: Mp3Quality::High, remove_from_recorder: false }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum AudioFormat {
-    #[default]
+    /// The recorder's file, byte for byte.
     Original,
-    Mp3,
+    /// An MP3 of the cleaned-up sound (normalized loudness, gentle leveling, denoised).
+    /// Serialized as `"clean"`; older configs said `"mp3"`.
+    #[default]
+    #[serde(alias = "mp3")]
+    Clean,
 }
 
 /// LAME VBR presets.
@@ -112,13 +120,26 @@ pub struct TranscriptAction {
     pub model: AsrModel,
     /// ISO 639-1 code, or `None` to detect the language.
     pub language: Option<String>,
+    /// Clean up the sound before transcribing: denoise and normalize loudness. Only the audio fed
+    /// to transcription and diarization is cleaned; the imported audio stays as recorded.
+    pub clean_audio: bool,
+    /// Tell speakers apart (diarization) and label them in the transcript.
+    pub speakers: bool,
     pub prettify: bool,
     pub llm: LlmChoice,
 }
 
 impl Default for TranscriptAction {
     fn default() -> Self {
-        Self { enabled: true, model: AsrModel::default(), language: None, prettify: true, llm: LlmChoice::default() }
+        Self {
+            enabled: true,
+            model: AsrModel::default(),
+            language: None,
+            clean_audio: true,
+            speakers: true,
+            prettify: true,
+            llm: LlmChoice::default(),
+        }
     }
 }
 
@@ -175,8 +196,10 @@ pub enum LlmChoice {
 }
 
 impl Default for LlmChoice {
+    /// Qwen3 4B on every platform: it keeps the speakers' words (names, gendered verb forms) far
+    /// better than Apple's model, which does not support Polish.
     fn default() -> Self {
-        if cfg!(target_os = "macos") { LlmChoice::AppleFoundation } else { LlmChoice::Gguf(GgufModel::Qwen3_4B) }
+        LlmChoice::Gguf(GgufModel::Qwen3_4B)
     }
 }
 
@@ -252,6 +275,14 @@ pub struct PdfAction {
     pub share_dir: Option<PathBuf>,
 }
 
+impl PdfAction {
+    /// Whether to share: PDF and share on, and a folder chosen. Share on with no folder is a
+    /// half-finished setting, not a failure.
+    pub fn sharing(&self) -> bool {
+        self.enabled && self.share && self.share_dir.is_some()
+    }
+}
+
 impl Default for PdfAction {
     fn default() -> Self {
         Self { enabled: true, style: NoteStyle::default(), share: false, share_dir: None }
@@ -270,9 +301,9 @@ pub struct NoteStyle {
 #[serde(rename_all = "kebab-case")]
 pub enum Theme {
     /// Old-style serif, centred running heads, generous margins.
-    #[default]
     Renaissance,
     /// Textbook: serif body, sans headings, numbered sections feel.
+    #[default]
     Textbook,
     /// Clean sans-serif.
     Modern,
@@ -461,7 +492,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config { data_dir: Some(dir.path().join("data")), ..Config::default() };
         cfg.recorders.push(RecorderConfig { volume_name: "INSTAMIC".into(), enabled: true });
-        cfg.audio.format = AudioFormat::Mp3;
+        cfg.audio.format = AudioFormat::Original;
         cfg.transcript.language = Some("pl".into());
         cfg.transcript.llm = LlmChoice::Gguf(GgufModel::Lfm3_1_7B);
         cfg.pdf.style.paper = Paper::Letter;
